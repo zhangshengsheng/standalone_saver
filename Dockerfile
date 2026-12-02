@@ -2,8 +2,8 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-# 转码与缩略图需要 ffmpeg
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+# 转码与缩略图需要 ffmpeg；tzdata 用于正确设置时区
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /app/requirements.txt

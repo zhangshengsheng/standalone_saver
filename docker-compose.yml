@@ -1,13 +1,83 @@
+name: lock-vision
+
+# ============================================================================
+# 智能锁视频监控中心 · 完整 Docker Compose
+#
+# 快速使用：
+#   1. 复制本文件同目录的 .env 可按需覆盖变量（可选）：
+#        APP_PORT=8806
+#        DATA_DIR=./data
+#        TZ=Asia/Shanghai
+#   2. 使用预构建多架构镜像（amd64 / arm64）：
+#        docker compose pull && docker compose up -d
+#   3. 或本地自行构建（自动匹配当前 CPU 架构）：
+#        docker compose up -d --build
+#
+# 所有数据（配置、凭证、录像、日志、缩略图、回收站）都在 DATA_DIR 内，
+# 迁移/备份只需拷贝该目录。建议把它指向飞牛 NAS 的共享目录。
+# ============================================================================
+
 services:
   lock-vision:
-    build: .
+    # 预构建镜像：linux/amd64 与 linux/arm64 双架构
+    image: ghcr.io/zhangshengsheng/standalone_saver:latest
+
+    # 本地构建（与上面的 image 同时存在时，compose 会构建并打上该标签）
+    build:
+      context: .
+      dockerfile: Dockerfile
+
     container_name: lock-vision
     restart: unless-stopped
+
+    # 宿主机端口:容器端口（应用固定监听 8806）
     ports:
-      - "8806:8806"
+      - "${APP_PORT:-8806}:8806"
+
     environment:
-      # 数据目录（配置、凭证、录像、日志都放这里，便于挂载到 NAS）
+      # 数据目录：配置、凭证、录像、日志都写到这里
       WB_DATA_DIR: /data
+      # 时区（影响录像文件名/日期筛选）
+      TZ: "${TZ:-Asia/Shanghai}"
+      # 只读外部资源超时（可选）
+      PYTHONUNBUFFERED: "1"
+
     volumes:
-      # 冒号左边改成飞牛 NAS 上的共享目录，例如 /vol1/1000/SmartLock
-      - ./data:/data
+      # 数据持久化；冒号左侧可改为 NAS 路径，例如 /vol1/1000/SmartLock
+      - "${DATA_DIR:-./data}:/data"
+
+    # 健康检查：未登录也能访问的接口，返回 200 即正常
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8806/api/auth/status', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+
+    # 日志轮转，避免长期运行占满磁盘
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    # 资源限制（按 NAS 性能自行调整；不需要可整段删除）
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1024M
+        reservations:
+          memory: 128M
+
+    # 网络：使用独立 bridge，避免与宿主机其它服务冲突
+    networks:
+      - lock-vision
+
+networks:
+  lock-vision:
+    driver: bridge
