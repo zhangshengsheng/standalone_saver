@@ -346,6 +346,22 @@ body::before {
 .notice-item .ntime { color: var(--text-3); font-size: 11.5px; margin-top: 6px; }
 .unread-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px rgba(91,140,255,.18); }
 
+/* ================= 电量显示 ================= */
+.bat-list { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
+.bat-line { display: flex; align-items: center; gap: 10px; }
+.bat-line .nm { color: var(--text-2); font-size: 12.5px; width: 64px; flex: 0 0 auto; }
+.bat-shell { position: relative; width: 68px; height: 22px; border: 1.5px solid rgba(148,170,210,.45); border-radius: 5px; padding: 2px; background: rgba(255,255,255,.03); }
+.bat-shell::after { content: ""; position: absolute; right: -4px; top: 50%; transform: translateY(-50%); width: 3px; height: 8px; border-radius: 0 2px 2px 0; background: rgba(148,170,210,.45); }
+.bat-fill { height: 100%; border-radius: 2px; transition: width .4s, background .4s; min-width: 2px; }
+.bat-fill.ok { background: linear-gradient(90deg, #2ee6a8, #62f0c4); }
+.bat-fill.mid { background: linear-gradient(90deg, #ffb454, #ffd08a); }
+.bat-fill.low { background: linear-gradient(90deg, #ff6b81, #ff9aab); }
+.bat-line .pct { font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.bat-line .pct.ok { color: #6ee7c2; }
+.bat-line .pct.mid { color: #ffcf8a; }
+.bat-line .pct.low { color: #ff9aab; }
+.bat-line .upd { margin-left: auto; color: var(--text-3); font-size: 11px; }
+
 .mobile-only { display: none; }
 .skeleton-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 16px; }
 

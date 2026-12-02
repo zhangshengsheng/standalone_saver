@@ -7,7 +7,7 @@ import traceback
 
 from .config import (AUTH_FILE, CONF, DAEMON_STATE_FILE, conf_save)
 from . import media
-from mi_cloud import MiCloud, MiCloudError
+from mi_cloud import MiCloud, MiCloudError, IO_HOST
 
 START_TS = time.time()
 
@@ -18,6 +18,7 @@ STATE = {
     "log": [],
     "daemon_thread": None,
     "device_cache": {"ts": 0, "list": [], "error": ""},
+    "battery_cache": {"ts": 0, "did": "", "data": None},
 }
 LOCK = threading.RLock()
 
@@ -287,11 +288,42 @@ def _firmware(d):
     return ""
 
 
+def battery_status(force=False):
+    """读取门锁/门铃电量（MIoT 属性：4.1003 门锁，10.1 门铃），带 2 分钟缓存。"""
+    did = CONF.get("did")
+    if not is_logged_in() or not did:
+        return None
+    with LOCK:
+        cache = STATE["battery_cache"]
+        if not force and cache["data"] and cache["did"] == did and time.time() - cache["ts"] < 120:
+            return cache["data"]
+    try:
+        payload = {"params": [
+            {"did": did, "siid": 4, "piid": 1003},
+            {"did": did, "siid": 10, "piid": 1},
+        ]}
+        r = STATE["cloud"].api_call(IO_HOST, "miotspec/prop/get", payload, "POST")
+        vals = {}
+        for it in r.get("result") or []:
+            if it.get("code") == 0 and it.get("value") is not None:
+                vals[f"{it['siid']}.{it['piid']}"] = {
+                    "value": int(it["value"]), "update": int(it.get("updateTime") or 0)}
+        data = {"lock": vals.get("4.1003"), "doorbell": vals.get("10.1"),
+                "ts": int(time.time())}
+        with LOCK:
+            STATE["battery_cache"] = {"ts": time.time(), "did": did, "data": data}
+        return data
+    except Exception as e:
+        elog(f"读取电量失败: {e}")
+        with LOCK:
+            return STATE["battery_cache"]["data"] if STATE["battery_cache"]["did"] == did else None
+
+
 def device_status():
     did, model = CONF.get("did", ""), CONF.get("model", "")
     out = {"did": did, "model": model, "name": "智能锁", "online": None,
            "firmware": "", "last_seen": "", "cloud_ready": is_logged_in(),
-           "error": ""}
+           "battery": None, "error": ""}
     if not is_logged_in():
         return out
     try:
@@ -314,6 +346,7 @@ def device_status():
         online = d.get("online")
     out["online"] = bool(online) if online is not None else None
     out["last_seen"] = str(d.get("lastOnline") or d.get("updateTime") or "")
+    out["battery"] = battery_status()
     return out
 
 

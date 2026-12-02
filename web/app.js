@@ -63,6 +63,19 @@ function fmtUptime(sec) {
 function catLabel(cat) {
   return { doorbell: '门铃', motion: '人体检测', unlock: '开门', close: '关门', alarm: '异常', record: '录像' }[cat] || '录像';
 }
+function batClass(v) {
+  if (v == null) return 'low';
+  if (v >= 50) return 'ok';
+  if (v >= 20) return 'mid';
+  return 'low';
+}
+function batText(v) { return v == null ? '未知' : v + '%'; }
+function fmtClock(sec) {
+  if (!sec) return '';
+  const d = new Date(sec * 1000);
+  const p = n => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
 function catIcon(cat) {
   return { doorbell: 'Bell', motion: 'User', unlock: 'Unlock', close: 'Lock', alarm: 'Warning', record: 'VideoCamera' }[cat] || 'VideoCamera';
 }
@@ -278,7 +291,8 @@ const DashboardView = {
       if (!d || d.online === null) return { cls: '', text: '设备状态未知' };
       return d.online ? { cls: 'ok', text: '设备在线' } : { cls: 'bad', text: '设备离线' };
     });
-    return { data, loading, chartEl, load, store, devicePill, fmtSize, fmtDuration, catIcon, catLabel, fmtUptime, openPlayer };
+    return { data, loading, chartEl, load, store, devicePill, fmtSize, fmtDuration, catIcon, catLabel, fmtUptime, openPlayer,
+             batClass, batText, fmtClock };
   },
   template: `
   <div v-loading="loading">
@@ -360,6 +374,20 @@ const DashboardView = {
             <span class="pill" :class="devicePill.cls"><i class="led"></i>{{ devicePill.text }}</span>
             <span class="pill" :class="data.system.mi_logged_in ? 'ok' : 'warn'"><i class="led"></i>小米云{{ data.system.mi_logged_in ? '已连接' : '未登录' }}</span>
             <span class="pill" :class="data.storage.connected ? 'ok' : 'bad'"><i class="led"></i>{{ data.storage.nas_label }}{{ data.storage.connected ? '正常' : '离线' }}</span>
+          </div>
+          <div class="bat-list" v-if="data.device.battery && (data.device.battery.lock || data.device.battery.doorbell)">
+            <div class="bat-line" v-if="data.device.battery.lock">
+              <span class="nm">门锁电量</span>
+              <span class="bat-shell"><i class="bat-fill" :class="batClass(data.device.battery.lock.value)" :style="{ width: data.device.battery.lock.value + '%' }"></i></span>
+              <span class="pct" :class="batClass(data.device.battery.lock.value)">{{ batText(data.device.battery.lock.value) }}</span>
+              <span class="upd">{{ fmtClock(data.device.battery.lock.update) }} 更新</span>
+            </div>
+            <div class="bat-line" v-if="data.device.battery.doorbell">
+              <span class="nm">门铃电量</span>
+              <span class="bat-shell"><i class="bat-fill" :class="batClass(data.device.battery.doorbell.value)" :style="{ width: data.device.battery.doorbell.value + '%' }"></i></span>
+              <span class="pct" :class="batClass(data.device.battery.doorbell.value)">{{ batText(data.device.battery.doorbell.value) }}</span>
+              <span class="upd">{{ fmtClock(data.device.battery.doorbell.update) }} 更新</span>
+            </div>
           </div>
         </div>
 
@@ -772,7 +800,7 @@ const DevicesView = {
       finally { testing.value = false; }
     }
     onMounted(() => load(false));
-    return { data, loading, testing, load, pick, test, store };
+    return { data, loading, testing, load, pick, test, store, batClass, batText, fmtClock };
   },
   template: `
   <div v-loading="loading">
@@ -800,6 +828,20 @@ const DevicesView = {
             <i class="led"></i>{{ data.current.online ? '在线' : (data.current.online === null ? '状态未知' : '离线') }}
           </span>
         </div>
+        <div class="bat-list" v-if="data.current && data.current.battery && (data.current.battery.lock || data.current.battery.doorbell)">
+          <div class="bat-line" v-if="data.current.battery.lock">
+            <span class="nm">门锁电量</span>
+            <span class="bat-shell"><i class="bat-fill" :class="batClass(data.current.battery.lock.value)" :style="{ width: data.current.battery.lock.value + '%' }"></i></span>
+            <span class="pct" :class="batClass(data.current.battery.lock.value)">{{ batText(data.current.battery.lock.value) }}</span>
+            <span class="upd">{{ fmtClock(data.current.battery.lock.update) }} 更新</span>
+          </div>
+          <div class="bat-line" v-if="data.current.battery.doorbell">
+            <span class="nm">门铃电量</span>
+            <span class="bat-shell"><i class="bat-fill" :class="batClass(data.current.battery.doorbell.value)" :style="{ width: data.current.battery.doorbell.value + '%' }"></i></span>
+            <span class="pct" :class="batClass(data.current.battery.doorbell.value)">{{ batText(data.current.battery.doorbell.value) }}</span>
+            <span class="upd">{{ fmtClock(data.current.battery.doorbell.update) }} 更新</span>
+          </div>
+        </div>
         <el-alert v-if="!data.logged_in" type="warning" :closable="false" show-icon
                   title="小米账号未登录，无法获取设备状态。请前往「云端录像」完成登录。" style="margin-top:8px" />
       </div>
@@ -813,6 +855,15 @@ const DevicesView = {
           <el-table-column prop="model" label="型号" min-width="150" />
           <el-table-column prop="did" label="设备 ID" min-width="140" />
           <el-table-column prop="firmware" label="固件" width="130" />
+          <el-table-column label="电量" width="90">
+            <template #default="{ row }">
+              <span v-if="data.current && row.did === data.current.did && data.current.battery && data.current.battery.lock"
+                    class="pct" :class="batClass(data.current.battery.lock.value)">
+                {{ data.current.battery.lock.value }}%
+              </span>
+              <span v-else style="color:#6b7994">—</span>
+            </template>
+          </el-table-column>
           <el-table-column label="状态" width="100">
             <template #default="{ row }">
               <el-tag size="small" :type="row.online ? 'success' : 'info'">{{ row.online ? '在线' : '离线' }}</el-tag>
