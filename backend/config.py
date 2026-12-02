@@ -38,6 +38,9 @@ DEFAULT_CONF = {
     "notify_web": True,
     "notify_desktop": False,
     "notify_webhook": "",
+    # 低电量提醒
+    "battery_warn_enabled": True,
+    "battery_warn_threshold": 20,
 }
 
 LOCK = threading.RLock()

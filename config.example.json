@@ -11,5 +11,7 @@
   "space_warn_percent": 90,
   "notify_web": true,
   "notify_desktop": false,
-  "notify_webhook": ""
+  "notify_webhook": "",
+  "battery_warn_enabled": true,
+  "battery_warn_threshold": 20
 }

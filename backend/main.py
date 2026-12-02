@@ -434,6 +434,18 @@ def device_test():
         return {"ok": False, "message": str(e)[:160]}
 
 
+@app.get("/api/battery", dependencies=[Depends(authed)])
+def battery_status():
+    return {"battery": cloudsvc.battery_status(force=True),
+            "enabled": bool(CONF.get("battery_warn_enabled", True)),
+            "threshold": int(CONF.get("battery_warn_threshold", 20))}
+
+
+@app.post("/api/battery/check", dependencies=[Depends(authed)])
+def battery_check():
+    return {"alerts": cloudsvc.check_battery_alert()}
+
+
 # ---------------- 小米云 ----------------
 
 @app.get("/api/cloud/status", dependencies=[Depends(authed)])
@@ -599,7 +611,8 @@ def settings_get():
 @app.post("/api/settings", dependencies=[Depends(authed)])
 def settings_set(payload: dict = Body(...)):
     allowed = ("system_name", "did", "model", "save_dir", "nas_label",
-               "backfill_days", "notify_web", "notify_desktop", "notify_webhook")
+               "backfill_days", "notify_web", "notify_desktop", "notify_webhook",
+               "battery_warn_enabled", "battery_warn_threshold")
     update = {k: payload[k] for k in allowed if k in payload}
     if "save_dir" in update and update["save_dir"]:
         os.makedirs(update["save_dir"], exist_ok=True)

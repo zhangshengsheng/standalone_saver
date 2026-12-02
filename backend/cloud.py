@@ -319,6 +319,46 @@ def battery_status(force=False):
             return STATE["battery_cache"]["data"] if STATE["battery_cache"]["did"] == did else None
 
 
+def check_battery_alert():
+    """按阈值检查门锁/门铃电量，低于阈值时发送站内通知（同一设备 12 小时内只提醒一次）。"""
+    if not CONF.get("battery_warn_enabled", True):
+        return []
+    data = battery_status()
+    if not data:
+        return []
+    threshold = int(CONF.get("battery_warn_threshold", 20))
+    recent, _ = media.notifications_list()
+    cutoff = time.time() - 12 * 3600
+    alerts = []
+    for key, label in (("lock", "门锁"), ("doorbell", "门铃")):
+        item = data.get(key)
+        if not item or item.get("value") is None:
+            continue
+        value = int(item["value"])
+        if value > threshold:
+            continue
+        title = f"{label}电量不足"
+        if any(n.get("kind") == "battery" and n.get("title") == title and n.get("ts", 0) > cutoff
+               for n in recent):
+            continue
+        media.notify("warning", title,
+                     f"当前电量 {value}%，已低于提醒阈值 {threshold}%，请及时更换电池",
+                     kind="battery")
+        elog(f"低电量提醒: {label} {value}% <= {threshold}%")
+        alerts.append({"device": label, "value": value, "threshold": threshold})
+    return alerts
+
+
+def battery_loop():
+    while True:
+        try:
+            if is_logged_in():
+                check_battery_alert()
+        except Exception as e:
+            elog(f"电量检查异常: {e}")
+        time.sleep(600)
+
+
 def device_status():
     did, model = CONF.get("did", ""), CONF.get("model", "")
     out = {"did": did, "model": model, "name": "智能锁", "online": None,
@@ -516,4 +556,5 @@ def start_background():
         conf_save()
     ensure_daemon()
     threading.Thread(target=purge_loop, daemon=True).start()
+    threading.Thread(target=battery_loop, daemon=True).start()
     threading.Thread(target=media.meta_probe_durations, daemon=True).start()

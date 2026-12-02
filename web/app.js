@@ -1289,7 +1289,8 @@ const RecycleView = {
 const SettingsView = {
   setup() {
     const cfg = reactive({ system_name: '', save_dir: '', nas_label: '', backfill_days: 3,
-                           notify_web: true, notify_desktop: false, notify_webhook: '' });
+                           notify_web: true, notify_desktop: false, notify_webhook: '',
+                           battery_warn_enabled: true, battery_warn_threshold: 20 });
     const info = ref(null);
     const mi = ref(null);
     const saving = ref(false);
@@ -1343,6 +1344,13 @@ const SettingsView = {
           <el-form-item label="通知">
             <el-switch v-model="cfg.notify_web" active-text="站内通知" style="margin-right:18px" />
             <el-switch v-model="cfg.notify_desktop" active-text="浏览器桌面通知" />
+          </el-form-item>
+          <el-form-item label="低电量提醒">
+            <el-switch v-model="cfg.battery_warn_enabled" active-text="开启" style="margin-right:16px" />
+            <span style="color:#9aa8c0;font-size:13px">低于</span>
+            <el-input-number v-model="cfg.battery_warn_threshold" :min="1" :max="100"
+                             :disabled="!cfg.battery_warn_enabled" size="small" style="margin:0 8px" />
+            <span style="color:#9aa8c0;font-size:13px">% 时发送通知</span>
           </el-form-item>
           <el-form-item label="Webhook 通知地址（可选）">
             <el-input v-model="cfg.notify_webhook" placeholder="企业微信 / 钉钉 / 飞书机器人地址" />
