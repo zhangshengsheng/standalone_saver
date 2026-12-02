@@ -195,6 +195,10 @@ body::before {
 .stat .num { font-size: 27px; font-weight: 750; margin: 12px 0 4px; letter-spacing: .5px; font-variant-numeric: tabular-nums; }
 .stat .num.grad { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .stat .sub { color: var(--text-3); font-size: 12px; }
+.stat.clickable { cursor: pointer; transition: transform .18s, border-color .18s, box-shadow .18s; }
+.stat.clickable:hover { transform: translateY(-2px); border-color: var(--border-strong); box-shadow: 0 18px 38px -26px rgba(0,0,0,.9); }
+.stat.clickable:hover .go-hint { opacity: 1; }
+.go-hint { color: #8fb0ff; opacity: .7; margin-left: 4px; font-size: 11px; transition: opacity .18s; }
 
 .dash-grid { display: grid; grid-template-columns: 1.65fr 1fr; gap: 16px; margin-top: 16px; }
 .dash-left, .dash-right { display: flex; flex-direction: column; gap: 16px; }

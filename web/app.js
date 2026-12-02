@@ -18,7 +18,7 @@ const store = reactive({
 function bump() { store.rev++; }
 
 async function api(path, opts = {}) {
-  const init = { ...opts };
+  const init = { cache: 'no-store', ...opts };
   if (init.body && typeof init.body !== 'string' && !(init.body instanceof Blob)) {
     init.body = JSON.stringify(init.body);
     init.headers = { 'Content-Type': 'application/json', ...(init.headers || {}) };
@@ -119,7 +119,8 @@ const LoginView = {
           const body = { password: form.password };
           if (needCaptcha.value) body.captcha = form.captcha;
           const r = await fetch('/api/auth/login', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+            method: 'POST', cache: 'no-store',
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
           });
           const j = await r.json().catch(() => ({}));
           if (!r.ok) {
@@ -326,6 +327,7 @@ const DashboardView = {
       });
     }
     function resize() { if (chart) chart.resize(); }
+    function go(p) { location.hash = p; }
     onMounted(() => { load(); window.addEventListener('resize', resize); });
     onUnmounted(() => { window.removeEventListener('resize', resize); if (chart) chart.dispose(); });
     watch(() => store.rev, load);
@@ -336,7 +338,7 @@ const DashboardView = {
       return d.online ? { cls: 'ok', text: '设备在线' } : { cls: 'bad', text: '设备离线' };
     });
     return { data, loading, chartEl, load, store, devicePill, fmtSize, fmtDuration, catIcon, catLabel, fmtUptime, openPlayer,
-             batClass, batText, fmtClock };
+             batClass, batText, fmtClock, go };
   },
   template: `
   <div v-loading="loading">
@@ -351,25 +353,25 @@ const DashboardView = {
     </div>
 
     <div class="stat-grid" v-if="data">
-      <div class="stat">
+      <div class="stat clickable" title="查看今日录像" @click="go('/videos')">
         <div class="top"><span>今日录像</span><span class="ico"><el-icon><VideoCamera /></el-icon></span></div>
         <div class="num grad">{{ data.stats.today_videos }}</div>
-        <div class="sub">今日产生的事件录像数量</div>
+        <div class="sub">今日产生的事件录像数量 <span class="go-hint">查看 ›</span></div>
       </div>
-      <div class="stat">
+      <div class="stat clickable" title="查看事件记录" @click="go('/events')">
         <div class="top"><span>今日事件</span><span class="ico"><el-icon><Bell /></el-icon></span></div>
         <div class="num">{{ data.stats.today_events }}</div>
-        <div class="sub">门铃 / 开门 / 异常等事件</div>
+        <div class="sub">门铃 / 开门 / 异常等事件 <span class="go-hint">查看 ›</span></div>
       </div>
-      <div class="stat">
+      <div class="stat clickable" title="查看全部录像" @click="go('/videos')">
         <div class="top"><span>录像总数</span><span class="ico"><el-icon><Files /></el-icon></span></div>
         <div class="num">{{ data.stats.total_videos }}</div>
-        <div class="sub">累计 {{ data.stats.total_size_text }}</div>
+        <div class="sub">累计 {{ data.stats.total_size_text }} <span class="go-hint">查看 ›</span></div>
       </div>
-      <div class="stat">
+      <div class="stat clickable" title="查看存储管理" @click="go('/storage')">
         <div class="top"><span>存储占用</span><span class="ico"><el-icon><Coin /></el-icon></span></div>
         <div class="num">{{ data.storage.percent }}<small style="font-size:15px">%</small></div>
-        <div class="sub">剩余 {{ data.storage.free_text }} / 共 {{ data.storage.total_text }}</div>
+        <div class="sub">剩余 {{ data.storage.free_text }} / 共 {{ data.storage.total_text }} <span class="go-hint">查看 ›</span></div>
       </div>
     </div>
 
@@ -418,6 +420,10 @@ const DashboardView = {
             <span class="pill" :class="devicePill.cls"><i class="led"></i>{{ devicePill.text }}</span>
             <span class="pill" :class="data.system.mi_logged_in ? 'ok' : 'warn'"><i class="led"></i>小米云{{ data.system.mi_logged_in ? '已连接' : '未登录' }}</span>
             <span class="pill" :class="data.storage.connected ? 'ok' : 'bad'"><i class="led"></i>{{ data.storage.nas_label }}{{ data.storage.connected ? '正常' : '离线' }}</span>
+            <span class="pill" v-if="data.device.battery && data.device.battery.lock"
+                  :class="batClass(data.device.battery.lock.value) === 'ok' ? 'ok' : (batClass(data.device.battery.lock.value) === 'mid' ? 'warn' : 'bad')">
+              <i class="led"></i>门锁电量 {{ data.device.battery.lock.value }}%
+            </span>
           </div>
           <div class="bat-list" v-if="data.device.battery && (data.device.battery.lock || data.device.battery.doorbell)">
             <div class="bat-line" v-if="data.device.battery.lock">
