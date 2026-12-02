@@ -1,0 +1,86 @@
+"""全局配置与持久化（读取 web_config.json，敏感字段只在服务端使用）。"""
+import json
+import os
+import threading
+
+APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.environ.get("WB_DATA_DIR") or APP_DIR
+BASE_DIR = DATA_DIR
+CONF_FILE = os.path.join(DATA_DIR, "web_config.json")
+AUTH_FILE = os.path.join(DATA_DIR, "mi_cloud_auth.json")
+DAEMON_STATE_FILE = os.path.join(DATA_DIR, "daemon_state.json")
+
+# 运行期生成的私有数据文件（不要提交到仓库）
+RUNTIME_FILES = {
+    "notifications": os.path.join(DATA_DIR, "notifications.json"),
+    "storage_log": os.path.join(DATA_DIR, "storage_log.json"),
+    "shares": os.path.join(DATA_DIR, "shares.json"),
+    "op_log": os.path.join(DATA_DIR, "op_log.json"),
+}
+
+DEFAULT_CONF = {
+    "did": "",
+    "model": "",
+    "save_dir": os.path.join(DATA_DIR, "lock_videos_web"),
+    "poll_interval": 60,
+    "autodl": False,
+    "backfill_days": 3,
+    "web_password": "",
+    "mi_client_id": "",
+    # 展示与运维
+    "system_name": "智能锁视频监控中心",
+    "nas_label": "飞牛 NAS",
+    # 存储策略
+    "retention_days": 30,
+    "keep_recycle_days": 30,
+    "space_warn_percent": 90,
+    # 通知
+    "notify_web": True,
+    "notify_desktop": False,
+    "notify_webhook": "",
+}
+
+LOCK = threading.RLock()
+
+
+def _read_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, type(default)) else default
+    except Exception:
+        return default
+
+
+def _write_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+CONF = {**DEFAULT_CONF, **_read_json(CONF_FILE, {})}
+
+
+def conf_save():
+    with LOCK:
+        _write_json(CONF_FILE, CONF)
+
+
+def conf_update(**kv):
+    with LOCK:
+        CONF.update({k: v for k, v in kv.items() if v is not None})
+        conf_save()
+    return CONF
+
+
+def runtime_load(key, default):
+    return _read_json(RUNTIME_FILES[key], default)
+
+
+def runtime_save(key, data):
+    _write_json(RUNTIME_FILES[key], data)
+
+
+def ensure_dirs():
+    os.makedirs(CONF.get("save_dir") or DEFAULT_CONF["save_dir"], exist_ok=True)

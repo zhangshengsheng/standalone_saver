@@ -1,0 +1,592 @@
+"""录像媒体服务：视频元数据、缩略图、回收站、存储统计、通知、分享与日志。"""
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import time
+import urllib.parse
+
+from .config import CONF, LOCK, runtime_load, runtime_save
+
+META_NAME = ".meta.json"
+THUMB_SUBDIR = ".thumbs"
+RECYCLE_DIRNAME = "recycle_bin"
+VIDEO_EXTS = (".mp4", ".ts")
+
+EVENT_LABELS = {
+    "doorbell": "门铃呼叫", "ring": "门铃呼叫", "door_bell": "门铃呼叫",
+    "motion": "人体检测", "human": "人体检测", "person": "人体检测", "pir": "人体检测",
+    "unlock": "开门事件", "open": "开门事件",
+    "lock": "关门事件", "close": "关门事件",
+    "alarm": "异常告警", "tamper": "防撬告警", "forced": "异常开锁",
+    "low_battery": "低电量", "offline": "设备离线", "online": "设备上线",
+    "record": "录像", "video": "录像",
+}
+
+
+# ---------------- 基础工具 ----------------
+
+def fmt_dt(ts):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else ""
+
+
+def parse_name_ts(name):
+    """lock_20261202_194331.mp4 → 时间戳（秒）；解析不到返回 None。"""
+    m = re.search(r"(\d{8})[_-](\d{6})", name)
+    if not m:
+        return None
+    try:
+        return time.mktime(time.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S"))
+    except Exception:
+        return None
+
+
+def safe_join(rel):
+    root = os.path.abspath(CONF["save_dir"])
+    p = os.path.abspath(os.path.join(root, rel.replace("\\", "/")))
+    if os.path.commonpath([root, p]) != root:
+        raise ValueError("非法路径")
+    return p
+
+
+def probe_duration(path):
+    ff = shutil.which("ffprobe")
+    if not ff:
+        return None
+    try:
+        r = subprocess.run([ff, "-v", "error", "-show_entries", "format=duration",
+                            "-of", "default=nw=1:nk=1", path],
+                           capture_output=True, text=True, timeout=25)
+        if r.returncode == 0 and r.stdout.strip():
+            return round(float(r.stdout.strip()), 2)
+    except Exception:
+        pass
+    return None
+
+
+def event_label(raw):
+    if not raw:
+        return "门前录像"
+    k = str(raw).lower()
+    if k.strip() in ("undefined", "undefine", "unknown", "none", "default"):
+        return "门前录像"
+    for key, label in EVENT_LABELS.items():
+        if key in k:
+            return label
+    return str(raw)
+
+
+def event_category(label):
+    if "门铃" in label:
+        return "doorbell"
+    if "人体" in label or "有人" in label:
+        return "motion"
+    if "开门" in label:
+        return "unlock"
+    if "关门" in label:
+        return "close"
+    if "异常" in label or "撬" in label or "告警" in label:
+        return "alarm"
+    return "record"
+
+
+CATEGORY_LABELS = {
+    "doorbell": "门铃", "motion": "人体检测", "unlock": "开门",
+    "close": "关门", "alarm": "异常", "record": "录像",
+}
+
+
+# ---------------- 视频元数据 ----------------
+
+def meta_path():
+    return os.path.join(CONF["save_dir"], META_NAME)
+
+
+def meta_load():
+    try:
+        with open(meta_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def meta_save(m):
+    p = meta_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(m, f, ensure_ascii=False, indent=1, sort_keys=True)
+    os.replace(tmp, p)
+
+
+def meta_set(rel, **fields):
+    rel = rel.replace("\\", "/")
+    with LOCK:
+        m = meta_load()
+        cur = dict(m.get(rel) or {})
+        cur.update(fields)
+        cur["updated_at"] = int(time.time())
+        m[rel] = cur
+        meta_save(m)
+    return cur
+
+
+def meta_del(rel):
+    rel = rel.replace("\\", "/")
+    with LOCK:
+        m = meta_load()
+        if m.pop(rel, None) is not None:
+            meta_save(m)
+
+
+def meta_backfill():
+    """给既有视频补元数据（产生时间取自文件名，保存时间取文件时间）。"""
+    root = CONF["save_dir"]
+    if not os.path.isdir(root):
+        return 0
+    m = meta_load()
+    added = 0
+    for day in os.listdir(root):
+        d = os.path.join(root, day)
+        if not os.path.isdir(d) or day.startswith(".") or day == RECYCLE_DIRNAME:
+            continue
+        for f in os.listdir(d):
+            if not f.endswith(VIDEO_EXTS):
+                continue
+            rel = f"{day}/{f}"
+            if rel in m:
+                continue
+            st = os.stat(os.path.join(d, f))
+            ts = parse_name_ts(f)
+            m[rel] = {
+                "event_ts": int(ts * 1000) if ts else None,
+                "event_time": fmt_dt(ts) if ts else "",
+                "saved_at": int(st.st_mtime),
+                "size": st.st_size,
+                "source": "filename" if ts else "file",
+            }
+            added += 1
+    if added:
+        with LOCK:
+            meta_save(m)
+    return added
+
+
+def meta_probe_durations():
+    root = CONF["save_dir"]
+    m = meta_load()
+    found = {}
+    for rel, it in m.items():
+        if it.get("duration"):
+            continue
+        p = os.path.join(root, rel)
+        if os.path.isfile(p):
+            d = probe_duration(p)
+            if d:
+                found[rel] = d
+    if found:
+        with LOCK:
+            m2 = meta_load()
+            for rel, d in found.items():
+                m2.setdefault(rel, {})["duration"] = d
+            meta_save(m2)
+    return len(found)
+
+
+def list_saved():
+    root = CONF["save_dir"]
+    items = []
+    meta = meta_load()
+    if os.path.isdir(root):
+        for day in sorted(os.listdir(root), reverse=True):
+            d = os.path.join(root, day)
+            if not os.path.isdir(d) or day.startswith(".") or day == RECYCLE_DIRNAME:
+                continue
+            for f in sorted(os.listdir(d), reverse=True):
+                if not f.endswith(VIDEO_EXTS):
+                    continue
+                p = os.path.join(d, f)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                rel = (day + "/" + f).replace("\\", "/")
+                mi = meta.get(rel) or {}
+                ets = mi.get("event_ts")
+                if not ets:
+                    ts = parse_name_ts(f)
+                    ets = int(ts * 1000) if ts else None
+                label = event_label(mi.get("event_type"))
+                q = urllib.parse.quote(rel)
+                items.append({
+                    "rel": rel, "name": f, "size": st.st_size, "day": day,
+                    "event_ts": ets,
+                    "event_time": mi.get("event_time") or fmt_dt((ets or 0) / 1000),
+                    "prod_day": time.strftime("%Y-%m-%d", time.localtime(ets / 1000)) if ets else day,
+                    "saved_ts": mi.get("saved_at") or int(st.st_mtime),
+                    "saved_time": fmt_dt(mi.get("saved_at") or st.st_mtime),
+                    "file_id": mi.get("file_id"),
+                    "duration": mi.get("duration"),
+                    "event_type": mi.get("event_type") or "",
+                    "event_label": label,
+                    "category": event_category(label),
+                    "source": mi.get("source") or "",
+                    "media_url": "/media/" + q,
+                    "thumb_url": "/thumb?f=" + q,
+                    "download_url": "/download/" + q,
+                })
+    items.sort(key=lambda x: (x["event_ts"] or 0, x["name"]), reverse=True)
+    return items
+
+
+def find_saved(rel):
+    rel = rel.replace("\\", "/")
+    return next((x for x in list_saved() if x["rel"] == rel), None)
+
+
+def query_videos(date="", date_from="", date_to="", category="", q=""):
+    items = list_saved()
+    if date:
+        items = [x for x in items if x["prod_day"] == date]
+    if date_from:
+        items = [x for x in items if x["prod_day"] >= date_from]
+    if date_to:
+        items = [x for x in items if x["prod_day"] <= date_to]
+    if category and category != "all":
+        items = [x for x in items if x["category"] == category]
+    if q:
+        ql = q.lower()
+        items = [x for x in items if ql in x["name"].lower() or ql in x["event_label"].lower()
+                 or ql in x["rel"].lower() or ql in str(x.get("file_id") or "").lower()]
+    return items
+
+
+# ---------------- 缩略图 ----------------
+
+def _thumb_dir():
+    d = os.path.join(CONF["save_dir"], THUMB_SUBDIR)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def thumb_file(rel):
+    key = hashlib.md5(rel.encode("utf-8")).hexdigest()
+    return os.path.join(_thumb_dir(), key + ".jpg")
+
+
+def ensure_thumb(rel):
+    root = os.path.abspath(CONF["save_dir"])
+    src = os.path.abspath(os.path.join(root, rel.replace("\\", "/")))
+    if os.path.commonpath([root, src]) != root or not os.path.isfile(src):
+        return None
+    tp = thumb_file(rel)
+    if os.path.isfile(tp) and os.path.getsize(tp) > 0 and os.path.getmtime(tp) >= os.path.getmtime(src):
+        return tp
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        return None
+    for args in (["-ss", "1.5"], ["-ss", "0.5"], []):
+        try:
+            r = subprocess.run(
+                [ff, "-y", "-loglevel", "error", *args, "-i", src,
+                 "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4", tp],
+                capture_output=True, timeout=40)
+            if r.returncode == 0 and os.path.isfile(tp) and os.path.getsize(tp) > 0:
+                return tp
+        except Exception:
+            continue
+    return None
+
+
+PLACEHOLDER_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="480" height="360" viewBox="0 0 480 360">
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1b2130"/><stop offset="1" stop-color="#0f131c"/></linearGradient></defs>
+<rect width="480" height="360" fill="url(#g)"/>
+<circle cx="240" cy="168" r="44" fill="none" stroke="#3a465c" stroke-width="3"/>
+<circle cx="240" cy="168" r="15" fill="#3a465c"/>
+<text x="240" y="262" font-family="sans-serif" font-size="18" fill="#64708a" text-anchor="middle">无缩略图</text>
+</svg>""".encode("utf-8")
+
+
+# ---------------- 回收站 ----------------
+
+def recycle_dir():
+    d = os.path.join(CONF["save_dir"], RECYCLE_DIRNAME)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _recycle_index_path():
+    return os.path.join(recycle_dir(), "index.json")
+
+
+def recycle_load():
+    try:
+        data = json.load(open(_recycle_index_path(), encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _recycle_save(items):
+    json.dump(items, open(_recycle_index_path(), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+
+def move_to_recycle(rel_path):
+    src = safe_join(rel_path)
+    if not os.path.isfile(src):
+        raise FileNotFoundError("文件不存在: " + rel_path)
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    bin_name = f"{ts}_{os.path.basename(rel_path)}"
+    dst = os.path.join(recycle_dir(), bin_name)
+    shutil.move(src, dst)
+    try:
+        tf = thumb_file(rel_path.replace("\\", "/"))
+        if os.path.isfile(tf):
+            os.remove(tf)
+    except Exception:
+        pass
+    items = recycle_load()
+    rel_norm = rel_path.replace("\\", "/")
+    items.append({"id": bin_name, "orig": rel_norm,
+                  "file": RECYCLE_DIRNAME + "/" + bin_name,
+                  "deleted_at": int(time.time()),
+                  "size": os.path.getsize(dst),
+                  "meta": meta_load().get(rel_norm)})
+    _recycle_save(items)
+    meta_del(rel_norm)
+    slog("delete", rel_norm, True, "移入回收站")
+    notify("info", "录像已移入回收站", rel_norm)
+    return bin_name
+
+
+def restore_from_recycle(item_id):
+    items = recycle_load()
+    entry = next((x for x in items if x["id"] == item_id), None)
+    if not entry:
+        raise FileNotFoundError("回收站条目不存在")
+    src = safe_join(entry["file"])
+    dst = safe_join(entry["orig"])
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.move(src, dst)
+    _recycle_save([x for x in items if x["id"] != item_id])
+    it = dict(entry.get("meta") or {})
+    if it:
+        it["saved_at"] = int(os.path.getmtime(dst))
+        it["size"] = os.path.getsize(dst)
+        meta_set(entry["orig"], **it)
+    slog("restore", entry["orig"], True, "从回收站恢复")
+
+
+def permanent_delete(item_id):
+    items = recycle_load()
+    entry = next((x for x in items if x["id"] == item_id), None)
+    if not entry:
+        raise FileNotFoundError("回收站条目不存在")
+    try:
+        os.remove(safe_join(entry["file"]))
+    except OSError:
+        pass
+    _recycle_save([x for x in items if x["id"] != item_id])
+    slog("purge", entry["orig"], True, "彻底删除")
+
+
+def purge_recycle(keep_days=None):
+    keep_days = keep_days if keep_days is not None else int(CONF.get("keep_recycle_days", 30))
+    items = recycle_load()
+    now = time.time()
+    kept, removed = [], 0
+    for x in items:
+        if now - x["deleted_at"] > keep_days * 86400:
+            try:
+                os.remove(safe_join(x["file"]))
+                removed += 1
+            except OSError:
+                pass
+        else:
+            kept.append(x)
+    if removed:
+        _recycle_save(kept)
+    return removed
+
+
+def recycle_list():
+    now = time.time()
+    keep = int(CONF.get("keep_recycle_days", 30))
+    out = []
+    for x in reversed(recycle_load()):
+        out.append({**x,
+                    "size_text": human_size(x.get("size") or 0),
+                    "deleted_time": fmt_dt(x.get("deleted_at")),
+                    "days_left": max(0, keep - int((now - x["deleted_at"]) / 86400))})
+    return out
+
+
+# ---------------- 存储统计 / 保留策略 ----------------
+
+def human_size(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024
+
+
+def recording_usage():
+    root = CONF["save_dir"]
+    total = 0
+    count = 0
+    if os.path.isdir(root):
+        for day in os.listdir(root):
+            d = os.path.join(root, day)
+            if not os.path.isdir(d) or day.startswith(".") or day == RECYCLE_DIRNAME:
+                continue
+            for f in os.listdir(d):
+                if f.endswith(VIDEO_EXTS):
+                    try:
+                        total += os.path.getsize(os.path.join(d, f))
+                        count += 1
+                    except OSError:
+                        pass
+    return total, count
+
+
+def storage_stats():
+    root = CONF["save_dir"]
+    os.makedirs(root, exist_ok=True)
+    total, used, free = shutil.disk_usage(root)
+    rec_size, rec_count = recording_usage()
+    recycle_items = recycle_load()
+    recycle_size = sum(x.get("size") or 0 for x in recycle_items)
+    warn = int(CONF.get("space_warn_percent", 90))
+    percent = round(used / total * 100, 1) if total else 0
+    return {
+        "save_dir": root,
+        "nas_label": CONF.get("nas_label", "NAS"),
+        "total": total, "used": used, "free": free,
+        "percent": percent,
+        "recordings_size": rec_size, "recordings_count": rec_count,
+        "recycle_size": recycle_size, "recycle_count": len(recycle_items),
+        "retention_days": int(CONF.get("retention_days", 30)),
+        "space_warn_percent": warn,
+        "warning": percent >= warn,
+        "total_text": human_size(total), "used_text": human_size(used),
+        "free_text": human_size(free),
+        "recordings_text": human_size(rec_size), "recycle_text": human_size(recycle_size),
+        "connected": os.path.isdir(root),
+    }
+
+
+def cleanup_expired(days=None):
+    """把超过保留期的录像移入回收站，返回处理数量。"""
+    days = int(days if days is not None else CONF.get("retention_days", 30))
+    cutoff = time.time() - days * 86400
+    moved = 0
+    for item in list_saved():
+        ts = (item.get("event_ts") or item["saved_ts"] * 1000) / 1000
+        if ts < cutoff:
+            try:
+                move_to_recycle(item["rel"])
+                moved += 1
+            except Exception:
+                pass
+    if moved:
+        slog("cleanup", "", True, f"自动清理 {moved} 个超过 {days} 天的录像")
+        notify("warning", "已自动清理过期录像", f"共 {moved} 个超过 {days} 天的录像已移入回收站")
+    return moved
+
+
+def integrity_check():
+    root = CONF["save_dir"]
+    meta = meta_load()
+    missing, empty = [], []
+    for rel in meta:
+        p = os.path.join(root, rel)
+        if not os.path.isfile(p):
+            missing.append(rel)
+        elif os.path.getsize(p) == 0:
+            empty.append(rel)
+    return {"missing": missing, "empty": empty, "ok": not missing and not empty,
+            "checked": len(meta)}
+
+
+# ---------------- 通知 ----------------
+
+def notify(level, title, message="", kind="system"):
+    if not CONF.get("notify_web", True):
+        return
+    items = runtime_load("notifications", [])
+    items.insert(0, {"id": secrets.token_hex(8), "level": level, "title": title,
+                     "message": message, "kind": kind, "ts": int(time.time()),
+                     "time": fmt_dt(time.time()), "read": False})
+    runtime_save("notifications", items[:300])
+
+
+def notifications_list():
+    items = runtime_load("notifications", [])
+    return items, sum(1 for x in items if not x.get("read"))
+
+
+def notifications_mark(ids=None, all_flag=False):
+    items = runtime_load("notifications", [])
+    if all_flag:
+        for x in items:
+            x["read"] = True
+    else:
+        ids = set(ids or [])
+        for x in items:
+            if x["id"] in ids:
+                x["read"] = True
+    runtime_save("notifications", items)
+
+
+def notifications_clear():
+    runtime_save("notifications", [])
+
+
+# ---------------- 存储日志 / 操作日志 ----------------
+
+def slog(action, rel, ok, msg=""):
+    items = runtime_load("storage_log", [])
+    items.insert(0, {"ts": int(time.time()), "time": fmt_dt(time.time()), "action": action,
+                     "rel": rel, "ok": bool(ok), "msg": msg})
+    runtime_save("storage_log", items[:1000])
+
+
+def storage_logs(limit=200):
+    return runtime_load("storage_log", [])[:limit]
+
+
+def op_log(action, detail="", ip=""):
+    items = runtime_load("op_log", [])
+    items.insert(0, {"ts": int(time.time()), "time": fmt_dt(time.time()),
+                     "action": action, "detail": detail, "ip": ip})
+    runtime_save("op_log", items[:1000])
+
+
+# ---------------- 分享链接 ----------------
+
+def create_share(rel, hours=24):
+    if not find_saved(rel):
+        raise FileNotFoundError("录像不存在")
+    token = secrets.token_urlsafe(16)
+    data = runtime_load("shares", {})
+    data[token] = {"rel": rel.replace("\\", "/"), "created": int(time.time()),
+                   "expire": int(time.time() + hours * 3600)}
+    runtime_save("shares", data)
+    return token
+
+
+def resolve_share(token):
+    data = runtime_load("shares", {})
+    item = data.get(token)
+    if not item:
+        return None
+    if item["expire"] < time.time():
+        data.pop(token, None)
+        runtime_save("shares", data)
+        return None
+    return item

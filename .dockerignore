@@ -1,0 +1,14 @@
+.git
+.gitignore
+__pycache__
+*.pyc
+lock_videos
+lock_videos_web
+data
+web_config.json
+mi_cloud_auth.json
+daemon_state.json
+*.json
+*.log
+.thumbs
+recycle_bin

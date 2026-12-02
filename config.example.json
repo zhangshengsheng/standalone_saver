@@ -1,0 +1,15 @@
+{
+  "did": "",
+  "model": "loock.lock.t3pul",
+  "poll_interval": 60,
+  "autodl": false,
+  "backfill_days": 3,
+  "system_name": "智能锁视频监控中心",
+  "nas_label": "飞牛 NAS",
+  "retention_days": 30,
+  "keep_recycle_days": 30,
+  "space_warn_percent": 90,
+  "notify_web": true,
+  "notify_desktop": false,
+  "notify_webhook": ""
+}

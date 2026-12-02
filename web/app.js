@@ -1,0 +1,1451 @@
+/* 智能锁视频监控中心 · Vue 3 + Element Plus 前端 */
+const { createApp, ref, reactive, computed, watch, nextTick, onMounted, onUnmounted } = Vue;
+const { ElMessage, ElMessageBox } = ElementPlus;
+
+/* ---------------- 基础工具 ---------------- */
+const store = reactive({
+  authed: true,
+  initialized: true,
+  system_name: '智能锁视频监控中心',
+  version: '',
+  unread: 0,
+  mi_logged_in: false,
+  daemon: false,
+  rev: 0,
+  player: { open: false, rel: '', time: 0 },
+});
+
+function bump() { store.rev++; }
+
+async function api(path, opts = {}) {
+  const init = { ...opts };
+  if (init.body && typeof init.body !== 'string' && !(init.body instanceof Blob)) {
+    init.body = JSON.stringify(init.body);
+    init.headers = { 'Content-Type': 'application/json', ...(init.headers || {}) };
+  }
+  const r = await fetch(path, init);
+  const ct = r.headers.get('content-type') || '';
+  let data = ct.includes('application/json') ? await r.json() : await r.text();
+  if (!r.ok) {
+    if (r.status === 401 || r.status === 403) store.authed = false;
+    throw new Error((data && data.detail) || ('请求失败 ' + r.status));
+  }
+  return data;
+}
+
+async function refreshBadges() {
+  try {
+    const n = await api('/api/notifications');
+    store.unread = n.unread;
+  } catch (e) { /* ignore */ }
+}
+
+function fmtSize(n) {
+  n = Number(n || 0);
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i === 0 ? Math.round(n) : n.toFixed(1)) + ' ' + u[i];
+}
+function fmtDuration(s) {
+  if (!s) return '—';
+  s = Math.round(Number(s));
+  const m = Math.floor(s / 60);
+  return m ? `${m}:${String(s % 60).padStart(2, '0')}` : `${s}s`;
+}
+function fmtUptime(sec) {
+  sec = Number(sec || 0);
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+  if (d) return `${d} 天 ${h} 小时`;
+  if (h) return `${h} 小时 ${m} 分`;
+  return `${m} 分钟`;
+}
+function catLabel(cat) {
+  return { doorbell: '门铃', motion: '人体检测', unlock: '开门', close: '关门', alarm: '异常', record: '录像' }[cat] || '录像';
+}
+function catIcon(cat) {
+  return { doorbell: 'Bell', motion: 'User', unlock: 'Unlock', close: 'Lock', alarm: 'Warning', record: 'VideoCamera' }[cat] || 'VideoCamera';
+}
+function openPlayer(rel, time) {
+  store.player.rel = rel;
+  store.player.time = time || 0;
+  store.player.open = true;
+}
+
+/* ---------------- 登录 / 初始化 ---------------- */
+const LoginView = {
+  emits: ['done'],
+  setup(props, { emit }) {
+    const initialized = ref(store.initialized);
+    const form = reactive({ password: '', password2: '' });
+    const loading = ref(false);
+    async function submit() {
+      loading.value = true;
+      try {
+        if (!initialized.value) {
+          if (form.password !== form.password2) throw new Error('两次输入的密码不一致');
+          await api('/api/auth/setup', { method: 'POST', body: { password: form.password, password2: form.password2 } });
+        } else {
+          await api('/api/auth/login', { method: 'POST', body: { password: form.password } });
+        }
+        store.authed = true;
+        emit('done');
+      } catch (e) {
+        ElMessage.error(e.message);
+      } finally {
+        loading.value = false;
+      }
+    }
+    return { initialized, form, loading, submit, store };
+  },
+  template: `
+  <div class="auth-wrap">
+    <div class="auth-card">
+      <div class="brand-badge"><el-icon><Lock /></el-icon></div>
+      <div class="auth-title">{{ initialized ? '欢迎回来' : '初始化访问密码' }}</div>
+      <div class="auth-sub">
+        {{ initialized ? '请输入访问密码进入智能锁视频监控中心' : '这是本系统的管理入口密码，与小米账号无关。请设置一个你记得住的密码。' }}
+      </div>
+      <el-form @submit.prevent="submit">
+        <el-form-item>
+          <el-input v-model="form.password" type="password" size="large" show-password
+                    :placeholder="initialized ? '访问密码' : '设置密码（至少 4 位）'" @keyup.enter="submit" />
+        </el-form-item>
+        <el-form-item v-if="!initialized">
+          <el-input v-model="form.password2" type="password" size="large" show-password
+                    placeholder="再次输入密码" @keyup.enter="submit" />
+        </el-form-item>
+        <el-button type="primary" :loading="loading" @click="submit">
+          {{ initialized ? '进 入 系 统' : '保 存 并 进 入' }}
+        </el-button>
+      </el-form>
+      <div class="auth-hint">小米账号登录在进入系统后的「设备管理 / 系统设置」中完成，两个登录相互独立。</div>
+    </div>
+  </div>`,
+};
+
+/* ---------------- 播放器 ---------------- */
+const PlayerDialog = {
+  setup() {
+    const item = ref(null);
+    const loading = ref(false);
+    const videoEl = ref(null);
+    const speed = ref(1);
+    const speeds = [0.5, 1, 1.5, 2];
+
+    async function load() {
+      if (!store.player.rel) return;
+      loading.value = true;
+      item.value = null;
+      try {
+        const d = await api('/api/video?rel=' + encodeURIComponent(store.player.rel));
+        item.value = d;
+        await nextTick();
+        const v = videoEl.value;
+        if (v && store.player.time) {
+          v.addEventListener('loadedmetadata', () => { try { v.currentTime = store.player.time; } catch (e) {} }, { once: true });
+        }
+      } catch (e) {
+        ElMessage.error(e.message);
+        store.player.open = false;
+      } finally {
+        loading.value = false;
+      }
+    }
+    watch(() => store.player.open, (o) => { if (o) { speed.value = 1; load(); } });
+    watch(() => store.player.rel, () => { if (store.player.open) load(); });
+
+    function setSpeed(s) {
+      speed.value = s;
+      if (videoEl.value) videoEl.value.playbackRate = s;
+    }
+    function goto(rel) { if (rel) { store.player.rel = rel; store.player.time = 0; } }
+    async function del() {
+      try {
+        await ElMessageBox.confirm('确定将该录像移入回收站吗？', '删除录像', { type: 'warning' });
+        await api('/api/videos/delete', { method: 'POST', body: { rels: [item.value.item.rel] } });
+        ElMessage.success('已移入回收站');
+        store.player.open = false;
+        bump();
+      } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败'); }
+    }
+    async function share() {
+      try {
+        const { value } = await ElMessageBox.prompt('设置分享有效期（小时）', '生成分享链接', {
+          inputValue: '24', inputPattern: /^\d+$/, inputErrorMessage: '请输入数字',
+        });
+        const r = await api('/api/videos/share', { method: 'POST', body: { rel: item.value.item.rel, hours: Number(value) } });
+        const url = location.origin + r.url;
+        try { await navigator.clipboard.writeText(url); ElMessage.success('分享链接已复制到剪贴板'); }
+        catch (e) { ElMessageBox.alert(url, '分享链接'); }
+      } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败'); }
+    }
+    return { store, item, loading, videoEl, speed, speeds, setSpeed, goto, del, share, fmtSize, fmtDuration };
+  },
+  template: `
+  <el-dialog v-model="store.player.open" width="860px" class="player-dialog" destroy-on-close
+             :title="item ? item.item.name : '录像播放'">
+    <div v-loading="loading">
+      <template v-if="item">
+        <div class="player-wrap">
+          <video ref="videoEl" controls autoplay playsinline :src="item.item.media_url"></video>
+        </div>
+        <div class="speed-row">
+          <span>播放速度</span>
+          <span v-for="s in speeds" :key="s" class="sp" :class="{ on: speed === s }" @click="setSpeed(s)">{{ s }}x</span>
+          <span style="margin-left:auto">
+            <el-button size="small" @click="goto(item.prev)" :disabled="!item.prev"><el-icon><ArrowLeft /></el-icon>上一条</el-button>
+            <el-button size="small" @click="goto(item.next)" :disabled="!item.next">下一条<el-icon><ArrowRight /></el-icon></el-button>
+          </span>
+        </div>
+        <div class="player-meta">
+          <div class="row"><span>事件类型</span><span>{{ item.item.event_label }}</span></div>
+          <div class="row"><span>产生时间</span><span>{{ item.item.event_time || '未记录' }}</span></div>
+          <div class="row"><span>时长</span><span>{{ fmtDuration(item.item.duration) }}</span></div>
+          <div class="row"><span>文件大小</span><span>{{ fmtSize(item.item.size) }}</span></div>
+          <div class="row"><span>保存时间</span><span>{{ item.item.saved_time }}</span></div>
+          <div class="row"><span>云端 fileId</span><span>{{ item.item.file_id || '未记录' }}</span></div>
+        </div>
+      </template>
+    </div>
+    <template #footer>
+      <el-button v-if="item" @click="share"><el-icon><Share /></el-icon>分享</el-button>
+      <el-button v-if="item" @click="del" type="danger" plain><el-icon><Delete /></el-icon>删除</el-button>
+      <el-button v-if="item" type="primary" tag="a" :href="item.item.download_url"><el-icon><Download /></el-icon>下载录像</el-button>
+    </template>
+  </el-dialog>`,
+};
+
+/* ---------------- 监控首页 ---------------- */
+const DashboardView = {
+  setup() {
+    const data = ref(null);
+    const loading = ref(true);
+    const chartEl = ref(null);
+    let chart = null;
+
+    async function load() {
+      loading.value = true;
+      try {
+        data.value = await api('/api/dashboard');
+        store.unread = data.value.stats.unread;
+        store.daemon = data.value.recording.daemon;
+        store.mi_logged_in = data.value.system.mi_logged_in;
+        renderChart();
+      } catch (e) { ElMessage.error(e.message); }
+      finally { loading.value = false; }
+    }
+    function renderChart() {
+      nextTick(() => {
+        if (!chartEl.value || !data.value) return;
+        if (!chart) chart = echarts.init(chartEl.value);
+        const t = data.value.trend || [];
+        chart.setOption({
+          grid: { left: 10, right: 14, top: 18, bottom: 6, containLabel: true },
+          tooltip: { trigger: 'axis', backgroundColor: '#131a29', borderColor: 'rgba(148,170,210,.2)', textStyle: { color: '#eaf0fb' } },
+          xAxis: {
+            type: 'category', data: t.map(x => x.label), boundaryGap: false,
+            axisLine: { lineStyle: { color: 'rgba(148,170,210,.18)' } },
+            axisLabel: { color: '#6b7994', fontSize: 11 }, axisTick: { show: false },
+          },
+          yAxis: {
+            type: 'value', minInterval: 1,
+            splitLine: { lineStyle: { color: 'rgba(148,170,210,.07)' } },
+            axisLabel: { color: '#6b7994', fontSize: 11 },
+          },
+          series: [{
+            type: 'line', smooth: true, symbol: 'circle', symbolSize: 6,
+            data: t.map(x => x.count),
+            lineStyle: { width: 2.5, color: '#5b8cff' },
+            itemStyle: { color: '#5b8cff', borderColor: '#0b0f19', borderWidth: 2 },
+            areaStyle: {
+              color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+                { offset: 0, color: 'rgba(91,140,255,.38)' },
+                { offset: 1, color: 'rgba(91,140,255,0)' },
+              ]),
+            },
+          }],
+        });
+      });
+    }
+    function resize() { if (chart) chart.resize(); }
+    onMounted(() => { load(); window.addEventListener('resize', resize); });
+    onUnmounted(() => { window.removeEventListener('resize', resize); if (chart) chart.dispose(); });
+    watch(() => store.rev, load);
+
+    const devicePill = computed(() => {
+      const d = data.value && data.value.device;
+      if (!d || d.online === null) return { cls: '', text: '设备状态未知' };
+      return d.online ? { cls: 'ok', text: '设备在线' } : { cls: 'bad', text: '设备离线' };
+    });
+    return { data, loading, chartEl, load, store, devicePill, fmtSize, fmtDuration, catIcon, catLabel, fmtUptime, openPlayer };
+  },
+  template: `
+  <div v-loading="loading">
+    <div class="page-head">
+      <div>
+        <div class="title">{{ data ? data.system.name : '监控首页' }}</div>
+        <div class="desc">智能锁视频监控与录像管理 · 实时掌握门前动态</div>
+      </div>
+      <div class="tools">
+        <el-button @click="load"><el-icon><Refresh /></el-icon>刷新</el-button>
+      </div>
+    </div>
+
+    <div class="stat-grid" v-if="data">
+      <div class="stat">
+        <div class="top"><span>今日录像</span><span class="ico"><el-icon><VideoCamera /></el-icon></span></div>
+        <div class="num grad">{{ data.stats.today_videos }}</div>
+        <div class="sub">今日产生的事件录像数量</div>
+      </div>
+      <div class="stat">
+        <div class="top"><span>今日事件</span><span class="ico"><el-icon><Bell /></el-icon></span></div>
+        <div class="num">{{ data.stats.today_events }}</div>
+        <div class="sub">门铃 / 开门 / 异常等事件</div>
+      </div>
+      <div class="stat">
+        <div class="top"><span>录像总数</span><span class="ico"><el-icon><Files /></el-icon></span></div>
+        <div class="num">{{ data.stats.total_videos }}</div>
+        <div class="sub">累计 {{ data.stats.total_size_text }}</div>
+      </div>
+      <div class="stat">
+        <div class="top"><span>存储占用</span><span class="ico"><el-icon><Coin /></el-icon></span></div>
+        <div class="num">{{ data.storage.percent }}<small style="font-size:15px">%</small></div>
+        <div class="sub">剩余 {{ data.storage.free_text }} / 共 {{ data.storage.total_text }}</div>
+      </div>
+    </div>
+
+    <div class="dash-grid" v-if="data">
+      <div class="dash-left">
+        <div class="hero">
+          <div class="bg" v-if="data.latest_video" :style="{ backgroundImage: 'url(' + data.latest_video.thumb_url + ')' }"></div>
+          <div class="veil"></div>
+          <div class="body">
+            <div class="tagline">LATEST RECORDING</div>
+            <template v-if="data.latest_video">
+              <h2>{{ data.latest_video.event_label }}</h2>
+              <div class="meta">
+                <span>{{ data.latest_video.event_time }}</span>
+                <span>时长 {{ fmtDuration(data.latest_video.duration) }}</span>
+                <span>{{ fmtSize(data.latest_video.size) }}</span>
+              </div>
+              <button class="play-big" @click="openPlayer(data.latest_video.rel)">
+                <el-icon><VideoPlay /></el-icon>
+              </button>
+            </template>
+            <div v-else class="empty">暂无录像，可在「云端录像」下载或开启自动保存守护</div>
+          </div>
+        </div>
+
+        <div class="panel panel-pad">
+          <div class="panel-title"><span class="bar"></span>近 7 天录像趋势<span class="extra">按产生日期统计</span></div>
+          <div ref="chartEl" style="height:210px"></div>
+        </div>
+      </div>
+
+      <div class="dash-right">
+        <div class="panel panel-pad">
+          <div class="panel-title"><span class="bar"></span>设备状态</div>
+          <div class="device-visual">
+            <div class="device-orb"><el-icon><Lock /></el-icon></div>
+            <div>
+              <div class="device-name">{{ data.device.name }}</div>
+              <div class="device-meta">
+                {{ data.device.model || '型号未知' }} · {{ data.device.did || '未绑定' }}<br>
+                固件 {{ data.device.firmware || '未知' }}
+              </div>
+            </div>
+          </div>
+          <div class="status-pills" style="margin-top:16px">
+            <span class="pill" :class="devicePill.cls"><i class="led"></i>{{ devicePill.text }}</span>
+            <span class="pill" :class="data.system.mi_logged_in ? 'ok' : 'warn'"><i class="led"></i>小米云{{ data.system.mi_logged_in ? '已连接' : '未登录' }}</span>
+            <span class="pill" :class="data.storage.connected ? 'ok' : 'bad'"><i class="led"></i>{{ data.storage.nas_label }}{{ data.storage.connected ? '正常' : '离线' }}</span>
+          </div>
+        </div>
+
+        <div class="panel panel-pad">
+          <div class="panel-title"><span class="bar"></span>存储状态<span class="extra">{{ data.storage.nas_label }}</span></div>
+          <div class="storage-ring">
+            <el-progress type="circle" :percentage="data.storage.percent" :width="108" :stroke-width="8"
+                         :color="data.storage.warning ? '#ff9a6b' : '#5b8cff'">
+              <template #default="{ percentage }">
+                <div style="font-size:19px;font-weight:700">{{ percentage }}%</div>
+                <div style="font-size:11px;color:#6b7994">已使用</div>
+              </template>
+            </el-progress>
+            <div class="txt" style="flex:1">
+              <div class="k">剩余可用</div>
+              <div class="v">{{ data.storage.free_text }}</div>
+              <div class="mini-bar" :class="{ warn: data.storage.warning }"><i :style="{ width: data.storage.percent + '%' }"></i></div>
+              <div class="k" style="margin-top:10px">录像 {{ data.storage.recordings_text }} · {{ data.storage.recordings_count }} 个</div>
+            </div>
+          </div>
+          <div class="status-pills" style="margin-top:14px">
+            <span class="pill" :class="'ok'"><i class="led"></i>录像服务{{ data.recording.status }}</span>
+            <span class="pill" :class="data.recording.daemon ? 'ok' : ''"><i class="led"></i>自动保存{{ data.recording.daemon ? '运行中' : '已停止' }}</span>
+          </div>
+        </div>
+
+        <div class="panel panel-pad">
+          <div class="panel-title"><span class="bar"></span>最近事件<span class="extra">{{ data.recent_events.length }} 条</span></div>
+          <div v-if="!data.recent_events.length" style="color:#6b7994;font-size:13px;padding:8px 0">暂无事件</div>
+          <div v-for="ev in data.recent_events" :key="ev.rel" class="event-row" @click="openPlayer(ev.rel)">
+            <div class="event-ico" :class="ev.category"><el-icon><component :is="catIcon(ev.category)" /></el-icon></div>
+            <div>
+              <div class="t">{{ ev.event_label }}</div>
+              <div class="s">{{ ev.event_time }}</div>
+            </div>
+            <div class="go">播放 ›</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`,
+};
+
+/* ---------------- 录像管理 ---------------- */
+const VideosView = {
+  setup() {
+    const items = ref([]);
+    const total = ref(0);
+    const page = ref(1);
+    const pageSize = ref(24);
+    const loading = ref(false);
+    const dateRange = ref(null);
+    const filters = reactive({ category: '', q: '' });
+    const selected = reactive(new Set());
+
+    async function load() {
+      loading.value = true;
+      try {
+        const p = new URLSearchParams({ page: page.value, page_size: pageSize.value, q: filters.q, category: filters.category });
+        if (dateRange.value && dateRange.value[0]) { p.set('date_from', dateRange.value[0]); p.set('date_to', dateRange.value[1]); }
+        const d = await api('/api/videos?' + p.toString());
+        items.value = d.items;
+        total.value = d.total;
+      } catch (e) { ElMessage.error(e.message); }
+      finally { loading.value = false; }
+    }
+    function search() { page.value = 1; load(); }
+    function reset() { dateRange.value = null; filters.category = ''; filters.q = ''; page.value = 1; load(); }
+    function toggle(rel, checked) { if (checked) selected.add(rel); else selected.delete(rel); }
+    function toggleAll(checked) { items.value.forEach(i => checked ? selected.add(i.rel) : selected.delete(i.rel)); }
+    function clearSel() { selected.clear(); }
+
+    async function batchDelete() {
+      try {
+        await ElMessageBox.confirm(`确定将选中的 ${selected.size} 个录像移入回收站吗？`, '批量删除', { type: 'warning' });
+        const r = await api('/api/videos/delete', { method: 'POST', body: { rels: [...selected] } });
+        ElMessage.success(`已移入回收站 ${r.ok} 个`);
+        clearSel(); load(); bump();
+      } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败'); }
+    }
+    async function batchDownload() {
+      try {
+        const r = await fetch('/api/videos/zip', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rels: [...selected] }),
+        });
+        if (!r.ok) throw new Error('打包下载失败');
+        const blob = await r.blob();
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'lock_videos.zip';
+        a.click();
+        URL.revokeObjectURL(a.href);
+        ElMessage.success('已开始下载压缩包');
+      } catch (e) { ElMessage.error(e.message); }
+    }
+    onMounted(load);
+    watch(() => store.rev, load);
+    const allChecked = computed(() => items.value.length > 0 && items.value.every(i => selected.has(i.rel)));
+
+    return { items, total, page, pageSize, loading, dateRange, filters, selected, load, search, reset,
+             toggle, toggleAll, clearSel, batchDelete, batchDownload, allChecked,
+             fmtSize, fmtDuration, openPlayer, store };
+  },
+  template: `
+  <div>
+    <div class="page-head">
+      <div><div class="title">录像管理</div><div class="desc">共 {{ total }} 个录像 · 支持筛选、播放、下载与批量清理</div></div>
+      <div class="tools">
+        <el-button tag="a" href="/api/videos/export"><el-icon><Download /></el-icon>导出记录</el-button>
+      </div>
+    </div>
+
+    <div class="panel panel-pad" style="margin-bottom:16px">
+      <div class="filter-bar">
+        <el-date-picker v-model="dateRange" type="daterange" value-format="YYYY-MM-DD"
+                        start-placeholder="开始日期" end-placeholder="结束日期" style="width:260px" />
+        <el-select v-model="filters.category" placeholder="全部事件" style="width:150px" @change="search">
+          <el-option label="全部事件" value="" />
+          <el-option label="门铃" value="doorbell" />
+          <el-option label="人体检测" value="motion" />
+          <el-option label="开门" value="unlock" />
+          <el-option label="异常" value="alarm" />
+          <el-option label="录像" value="record" />
+        </el-select>
+        <el-input v-model="filters.q" class="grow" placeholder="搜索文件名 / 事件 / fileId" clearable @keyup.enter="search" @clear="search">
+          <template #prefix><el-icon><Search /></el-icon></template>
+        </el-input>
+        <el-button type="primary" @click="search">查询</el-button>
+        <el-button @click="reset">重置</el-button>
+      </div>
+    </div>
+
+    <div v-loading="loading">
+      <el-empty v-if="!items.length" description="没有符合条件的录像" />
+      <div class="video-grid" v-else>
+        <div v-for="it in items" :key="it.rel" class="vcard" :class="{ selected: selected.has(it.rel) }">
+          <div class="vthumb" @click="openPlayer(it.rel)">
+            <img loading="lazy" :src="it.thumb_url" alt="" />
+            <div class="overlay"></div>
+            <span class="type-chip">{{ it.event_label }}</span>
+            <div class="sel-box" @click.stop>
+              <el-checkbox :model-value="selected.has(it.rel)" @change="v => toggle(it.rel, v)" />
+            </div>
+            <span class="dur">{{ fmtDuration(it.duration) }}</span>
+            <div class="play"><el-icon><VideoPlay /></el-icon></div>
+          </div>
+          <div class="vmeta">
+            <div class="t">{{ it.prod_day }}</div>
+            <div class="s">
+              <span>{{ it.event_time ? it.event_time.slice(11) : '时间未知' }}</span>
+              <span>{{ fmtSize(it.size) }}</span>
+              <span>{{ it.source === 'cloud' ? '云端' : '本地' }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="batch-bar" v-if="selected.size">
+        <el-checkbox :model-value="allChecked" @change="toggleAll">全选本页</el-checkbox>
+        <span class="count">已选择 {{ selected.size }} 个录像</span>
+        <span style="flex:1"></span>
+        <el-button size="small" @click="clearSel">取消</el-button>
+        <el-button size="small" type="primary" @click="batchDownload"><el-icon><Download /></el-icon>批量下载</el-button>
+        <el-button size="small" type="danger" plain @click="batchDelete"><el-icon><Delete /></el-icon>批量删除</el-button>
+      </div>
+
+      <el-pagination v-model:current-page="page" v-model:page-size="pageSize" :total="total"
+                     layout="total, sizes, prev, pager, next" :page-sizes="[12, 24, 48, 96]"
+                     @current-change="load" @size-change="search" />
+    </div>
+  </div>`,
+};
+
+/* ---------------- 事件记录 ---------------- */
+const EventsView = {
+  setup() {
+    const items = ref([]);
+    const total = ref(0);
+    const page = ref(1);
+    const pageSize = ref(20);
+    const loading = ref(false);
+    const dateRange = ref(null);
+    const filters = reactive({ category: '', q: '' });
+
+    async function load() {
+      loading.value = true;
+      try {
+        const p = new URLSearchParams({ page: page.value, page_size: pageSize.value, q: filters.q, category: filters.category });
+        if (dateRange.value && dateRange.value[0]) { p.set('date_from', dateRange.value[0]); p.set('date_to', dateRange.value[1]); }
+        const d = await api('/api/events?' + p.toString());
+        items.value = d.items; total.value = d.total;
+      } catch (e) { ElMessage.error(e.message); }
+      finally { loading.value = false; }
+    }
+    function search() { page.value = 1; load(); }
+    function reset() { dateRange.value = null; filters.category = ''; filters.q = ''; search(); }
+    function rowClick(row) { openPlayer(row.rel); }
+    onMounted(load);
+    watch(() => store.rev, load);
+    return { items, total, page, pageSize, loading, dateRange, filters, load, search, reset, rowClick, fmtSize, fmtDuration, catLabel };
+  },
+  template: `
+  <div>
+    <div class="page-head">
+      <div><div class="title">事件记录</div><div class="desc">门铃、人体检测、开门与异常事件，点击任意事件可直接定位播放对应录像</div></div>
+    </div>
+    <div class="panel panel-pad" style="margin-bottom:16px">
+      <div class="filter-bar">
+        <el-date-picker v-model="dateRange" type="daterange" value-format="YYYY-MM-DD"
+                        start-placeholder="开始日期" end-placeholder="结束日期" style="width:260px" />
+        <el-select v-model="filters.category" placeholder="全部类型" style="width:150px" @change="search">
+          <el-option label="全部类型" value="" />
+          <el-option label="门铃" value="doorbell" />
+          <el-option label="人体检测" value="motion" />
+          <el-option label="开门" value="unlock" />
+          <el-option label="异常" value="alarm" />
+          <el-option label="录像" value="record" />
+        </el-select>
+        <el-input v-model="filters.q" class="grow" placeholder="搜索事件" clearable @keyup.enter="search" @clear="search">
+          <template #prefix><el-icon><Search /></el-icon></template>
+        </el-input>
+        <el-button type="primary" @click="search">查询</el-button>
+        <el-button @click="reset">重置</el-button>
+      </div>
+    </div>
+    <div class="panel">
+      <el-table :data="items" v-loading="loading" @row-click="rowClick" style="width:100%" :row-style="{ cursor: 'pointer' }">
+        <el-table-column prop="time" label="发生时间" width="180" />
+        <el-table-column label="事件类型" width="140">
+          <template #default="{ row }"><el-tag effect="dark" :type="row.category === 'alarm' ? 'danger' : (row.category === 'doorbell' ? 'primary' : 'info')">{{ row.type }}</el-tag></template>
+        </el-table-column>
+        <el-table-column label="时长" width="100">
+          <template #default="{ row }">{{ fmtDuration(row.duration) }}</template>
+        </el-table-column>
+        <el-table-column prop="size_text" label="大小" width="110" />
+        <el-table-column prop="status" label="状态" width="110">
+          <template #default="{ row }"><span style="color:#6ee7c2">● {{ row.status }}</span></template>
+        </el-table-column>
+        <el-table-column label="操作" width="180">
+          <template #default="{ row }">
+            <el-button size="small" type="primary" text @click.stop="rowClick(row)"><el-icon><VideoPlay /></el-icon>播放</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <div class="panel-pad">
+        <el-pagination v-model:current-page="page" v-model:page-size="pageSize" :total="total"
+                       layout="total, prev, pager, next" @current-change="load" />
+      </div>
+    </div>
+  </div>`,
+};
+
+/* ---------------- 存储管理 ---------------- */
+const StorageView = {
+  setup() {
+    const data = ref(null);
+    const loading = ref(true);
+    const saving = ref(false);
+    const cfg = reactive({ retention_days: 30, space_warn_percent: 90, keep_recycle_days: 30 });
+    const integrity = ref(null);
+    const integrityOpen = ref(false);
+
+    async function load() {
+      loading.value = true;
+      try {
+        data.value = await api('/api/storage');
+        Object.assign(cfg, data.value.config);
+      } catch (e) { ElMessage.error(e.message); }
+      finally { loading.value = false; }
+    }
+    async function save() {
+      saving.value = true;
+      try {
+        await api('/api/storage/config', { method: 'POST', body: cfg });
+        ElMessage.success('存储策略已保存');
+        load();
+      } catch (e) { ElMessage.error(e.message); }
+      finally { saving.value = false; }
+    }
+    async function cleanup() {
+      try {
+        await ElMessageBox.confirm(`将把超过 ${cfg.retention_days} 天的录像移入回收站，是否继续？`, '立即清理', { type: 'warning' });
+        const r = await api('/api/storage/cleanup', { method: 'POST', body: { days: cfg.retention_days } });
+        ElMessage.success(`已清理 ${r.moved} 个过期录像`);
+        load(); bump();
+      } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败'); }
+    }
+    async function checkIntegrity() {
+      try {
+        integrity.value = await api('/api/storage/integrity', { method: 'POST' });
+        integrityOpen.value = true;
+      } catch (e) { ElMessage.error(e.message); }
+    }
+    onMounted(load);
+    return { data, loading, saving, cfg, save, cleanup, checkIntegrity, integrity, integrityOpen, fmtSize, store };
+  },
+  template: `
+  <div v-loading="loading">
+    <div class="page-head">
+      <div><div class="title">存储管理</div><div class="desc">录像存储在 {{ data ? data.stats.nas_label : 'NAS' }}，支持保留策略与自动清理</div></div>
+      <div class="tools"><el-button @click="load"><el-icon><Refresh /></el-icon>刷新</el-button></div>
+    </div>
+
+    <template v-if="data">
+      <div class="stat-grid">
+        <div class="stat">
+          <div class="top"><span>总容量</span><span class="ico"><el-icon><Coin /></el-icon></span></div>
+          <div class="num">{{ data.stats.total_text }}</div><div class="sub">{{ data.stats.save_dir }}</div>
+        </div>
+        <div class="stat">
+          <div class="top"><span>已使用</span><span class="ico"><el-icon><DataLine /></el-icon></span></div>
+          <div class="num">{{ data.stats.percent }}<small style="font-size:15px">%</small></div>
+          <div class="sub">{{ data.stats.used_text }}</div>
+        </div>
+        <div class="stat">
+          <div class="top"><span>剩余可用</span><span class="ico"><el-icon><FolderOpened /></el-icon></span></div>
+          <div class="num grad">{{ data.stats.free_text }}</div><div class="sub">低于阈值将触发提醒</div>
+        </div>
+        <div class="stat">
+          <div class="top"><span>录像占用</span><span class="ico"><el-icon><Files /></el-icon></span></div>
+          <div class="num">{{ data.stats.recordings_text }}</div>
+          <div class="sub">{{ data.stats.recordings_count }} 个录像 · 回收站 {{ data.stats.recycle_text }}</div>
+        </div>
+      </div>
+
+      <div class="dash-grid">
+        <div class="panel panel-pad">
+          <div class="panel-title"><span class="bar"></span>存储策略</div>
+          <el-form label-position="left" label-width="140px">
+            <el-form-item label="录像保留天数">
+              <el-input-number v-model="cfg.retention_days" :min="1" :max="3650" />
+              <span style="margin-left:10px;color:#6b7994;font-size:12px">超过后自动移入回收站</span>
+            </el-form-item>
+            <el-form-item label="空间告警阈值">
+              <el-input-number v-model="cfg.space_warn_percent" :min="50" :max="99" />
+              <span style="margin-left:10px;color:#6b7994;font-size:12px">%</span>
+            </el-form-item>
+            <el-form-item label="回收站保留天数">
+              <el-input-number v-model="cfg.keep_recycle_days" :min="1" :max="365" />
+            </el-form-item>
+            <el-form-item>
+              <el-button type="primary" :loading="saving" @click="save">保存策略</el-button>
+              <el-button @click="cleanup"><el-icon><Delete /></el-icon>立即清理过期录像</el-button>
+              <el-button @click="checkIntegrity"><el-icon><CircleCheck /></el-icon>完整性检查</el-button>
+            </el-form-item>
+          </el-form>
+          <div class="mini-bar" :class="{ warn: data.stats.warning }" style="margin-top:6px">
+            <i :style="{ width: data.stats.percent + '%' }"></i>
+          </div>
+          <div style="color:#6b7994;font-size:12px;margin-top:8px">
+            已用 {{ data.stats.used_text }} / 共 {{ data.stats.total_text }} ·
+            {{ data.stats.warning ? '空间不足，建议清理' : '空间充足' }}
+          </div>
+        </div>
+
+        <div class="panel panel-pad">
+          <div class="panel-title"><span class="bar"></span>存储日志<span class="extra">最近 120 条</span></div>
+          <el-table :data="data.logs" height="330" style="width:100%">
+            <el-table-column prop="time" label="时间" width="150" />
+            <el-table-column label="动作" width="90">
+              <template #default="{ row }">
+                <el-tag size="small" :type="row.ok ? 'success' : 'danger'">{{ row.action }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="rel" label="文件 / 说明" show-overflow-tooltip />
+          </el-table>
+        </div>
+      </div>
+    </template>
+
+    <el-dialog v-model="integrityOpen" title="文件完整性检查" width="560px">
+      <template v-if="integrity">
+        <div v-if="integrity.ok" style="color:#6ee7c2;font-size:15px"><el-icon><CircleCheck /></el-icon> 全部 {{ integrity.checked }} 个录像文件完整</div>
+        <template v-else>
+          <p style="color:#ff9aab">发现异常文件（不会展示未完成写入的录像）</p>
+          <p>缺失 {{ integrity.missing.length }} 个，空文件 {{ integrity.empty.length }} 个</p>
+          <div class="log-box" style="max-height:220px">{{ integrity.missing.concat(integrity.empty).join('\\n') }}</div>
+        </template>
+      </template>
+    </el-dialog>
+  </div>`,
+};
+
+/* ---------------- 设备管理 ---------------- */
+const DevicesView = {
+  setup() {
+    const data = ref(null);
+    const loading = ref(true);
+    const testing = ref(false);
+    async function load(scan) {
+      loading.value = true;
+      try { data.value = await api('/api/devices' + (scan ? '?scan=true' : '')); }
+      catch (e) { ElMessage.error(e.message); }
+      finally { loading.value = false; }
+    }
+    async function pick(row) {
+      try {
+        await api('/api/devices/pick', { method: 'POST', body: { did: row.did, model: row.model } });
+        ElMessage.success('已切换当前设备');
+        load();
+      } catch (e) { ElMessage.error(e.message); }
+    }
+    async function test() {
+      testing.value = true;
+      try {
+        const r = await api('/api/devices/test', { method: 'POST' });
+        r.ok ? ElMessage.success(r.message) : ElMessage.warning(r.message);
+      } catch (e) { ElMessage.error(e.message); }
+      finally { testing.value = false; }
+    }
+    onMounted(() => load(false));
+    return { data, loading, testing, load, pick, test, store };
+  },
+  template: `
+  <div v-loading="loading">
+    <div class="page-head">
+      <div><div class="title">设备管理</div><div class="desc">管理已接入的智能锁设备，查看状态与固件信息</div></div>
+      <div class="tools">
+        <el-button @click="load(true)"><el-icon><Refresh /></el-icon>扫描设备</el-button>
+        <el-button type="primary" :loading="testing" @click="test"><el-icon><Connection /></el-icon>测试连接</el-button>
+      </div>
+    </div>
+
+    <div v-if="data">
+      <div class="panel panel-pad" style="margin-bottom:16px">
+        <div class="panel-title"><span class="bar"></span>当前设备</div>
+        <div v-if="data.current" class="device-visual">
+          <div class="device-orb"><el-icon><Lock /></el-icon></div>
+          <div style="flex:1">
+            <div class="device-name">{{ data.current.name }}</div>
+            <div class="device-meta">
+              {{ data.current.model || '型号未知' }} · did {{ data.current.did || '未绑定' }}<br>
+              固件 {{ data.current.firmware || '未知' }}
+            </div>
+          </div>
+          <span class="pill" :class="data.current.online ? 'ok' : (data.current.online === null ? '' : 'bad')">
+            <i class="led"></i>{{ data.current.online ? '在线' : (data.current.online === null ? '状态未知' : '离线') }}
+          </span>
+        </div>
+        <el-alert v-if="!data.logged_in" type="warning" :closable="false" show-icon
+                  title="小米账号未登录，无法获取设备状态。请前往「云端录像」完成登录。" style="margin-top:8px" />
+      </div>
+
+      <div class="panel">
+        <div class="panel-pad" style="padding-bottom:6px">
+          <div class="panel-title" style="margin-bottom:4px"><span class="bar"></span>账号下设备<span class="extra">{{ data.devices.length }} 台</span></div>
+        </div>
+        <el-table :data="data.devices" style="width:100%">
+          <el-table-column prop="name" label="设备名称" min-width="160" />
+          <el-table-column prop="model" label="型号" min-width="150" />
+          <el-table-column prop="did" label="设备 ID" min-width="140" />
+          <el-table-column prop="firmware" label="固件" width="130" />
+          <el-table-column label="状态" width="100">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.online ? 'success' : 'info'">{{ row.online ? '在线' : '离线' }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="120">
+            <template #default="{ row }">
+              <el-button size="small" type="primary" text
+                         :disabled="data.current && row.did === data.current.did" @click="pick(row)">
+                {{ data.current && row.did === data.current.did ? '使用中' : '设为当前' }}
+              </el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+        <el-empty v-if="!data.devices.length" :description="data.logged_in ? (data.error || '未获取到设备') : '请先登录小米账号'" />
+      </div>
+    </div>
+  </div>`,
+};
+
+/* ---------------- 消息通知 ---------------- */
+const NotificationsView = {
+  setup() {
+    const items = ref([]);
+    const unread = ref(0);
+    const loading = ref(true);
+    async function load() {
+      loading.value = true;
+      try { const d = await api('/api/notifications'); items.value = d.items; unread.value = d.unread; store.unread = d.unread; }
+      catch (e) { ElMessage.error(e.message); }
+      finally { loading.value = false; }
+    }
+    async function readAll() {
+      await api('/api/notifications/read', { method: 'POST', body: { all: true } });
+      load();
+    }
+    async function clearAll() {
+      try {
+        await ElMessageBox.confirm('确定清空全部通知吗？', '清空通知', { type: 'warning' });
+        await api('/api/notifications/clear', { method: 'POST' });
+        load();
+      } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败'); }
+    }
+    function iconOf(n) { return { success: 'CircleCheck', info: 'InfoFilled', warning: 'Warning', error: 'CircleClose' }[n.level] || 'Bell'; }
+    onMounted(load);
+    return { items, unread, loading, load, readAll, clearAll, iconOf };
+  },
+  template: `
+  <div v-loading="loading">
+    <div class="page-head">
+      <div><div class="title">消息通知</div><div class="desc">录像保存、存储告警与设备异常等系统通知</div></div>
+      <div class="tools">
+        <el-button @click="readAll" :disabled="!unread">全部标为已读</el-button>
+        <el-button @click="clearAll" plain>清空通知</el-button>
+      </div>
+    </div>
+    <div class="panel">
+      <div v-if="!items.length"><el-empty description="暂无通知" /></div>
+      <div v-for="n in items" :key="n.id" class="notice-item">
+        <div class="nico" :class="n.level"><el-icon><component :is="iconOf(n)" /></el-icon></div>
+        <div style="flex:1">
+          <div class="nt">
+            <span v-if="!n.read" class="unread-dot"></span>{{ n.title }}
+          </div>
+          <div class="nm">{{ n.message }}</div>
+          <div class="ntime">{{ n.time }}</div>
+        </div>
+      </div>
+    </div>
+  </div>`,
+};
+
+/* ---------------- 云端录像 ---------------- */
+const CloudView = {
+  setup() {
+    const status = ref(null);
+    const events = ref([]);
+    const days = ref(7);
+    const loading = ref(false);
+    const loginForm = reactive({ username: '', password: '' });
+    const code = ref('');
+    const icode = ref('');
+    const importText = ref('');
+    const interval = ref(60);
+    const busy = ref(false);
+    let timer = null;
+
+    async function loadStatus() {
+      try {
+        status.value = await api('/api/cloud/status');
+        store.mi_logged_in = status.value.mi.logged_in;
+        store.daemon = !!status.value.daemon;
+        if (status.value.interval) interval.value = status.value.interval;
+      } catch (e) { /* ignore */ }
+    }
+    async function loadEvents() {
+      if (!(status.value && status.value.mi.logged_in)) return;
+      loading.value = true;
+      try { events.value = (await api('/api/cloud/events?days=' + days.value)).items; }
+      catch (e) { ElMessage.error(e.message); }
+      finally { loading.value = false; }
+    }
+    async function refreshAll() { await loadStatus(); await loadEvents(); }
+
+    async function doLogin() {
+      busy.value = true;
+      try {
+        await api('/api/cloud/login', { method: 'POST', body: { ...loginForm } });
+        await refreshAll();
+      } catch (e) { ElMessage.error(e.message); }
+      finally { busy.value = false; }
+    }
+    async function submitCaptcha() {
+      busy.value = true;
+      try {
+        await api('/api/cloud/captcha', { method: 'POST', body: { code: code.value } });
+        code.value = ''; await refreshAll();
+      } catch (e) { ElMessage.error(e.message); }
+      finally { busy.value = false; }
+    }
+    async function sendSms() {
+      busy.value = true;
+      try {
+        await api('/api/cloud/verify-send', { method: 'POST', body: { icode: icode.value || null } });
+        await loadStatus();
+        ElMessage.success('验证码已发送');
+      } catch (e) { ElMessage.error(e.message); }
+      finally { busy.value = false; }
+    }
+    async function submitVerify() {
+      busy.value = true;
+      try {
+        const r = await api('/api/cloud/verify-submit', { method: 'POST', body: { code: code.value } });
+        if (r.step === 'ok') ElMessage.success('登录成功');
+        code.value = ''; await refreshAll();
+      } catch (e) { ElMessage.error(e.message); }
+      finally { busy.value = false; }
+    }
+    async function doImport() {
+      busy.value = true;
+      try {
+        await api('/api/cloud/import', { method: 'POST', body: { auth: importText.value } });
+        ElMessage.success('已导入登录态');
+        importText.value = ''; await refreshAll();
+      } catch (e) { ElMessage.error(e.message); }
+      finally { busy.value = false; }
+    }
+    async function logout() {
+      await api('/api/cloud/logout', { method: 'POST' });
+      events.value = []; await refreshAll();
+    }
+    async function download(row) {
+      try {
+        await api('/api/cloud/download', { method: 'POST', body: { file_id: row.file_id, create_ts: row.create_ts } });
+        ElMessage.success('已加入下载队列');
+        setTimeout(loadStatus, 800);
+      } catch (e) { ElMessage.error(e.message); }
+    }
+    async function backfill() {
+      try {
+        await api('/api/cloud/backfill', { method: 'POST', body: { days: days.value } });
+        ElMessage.success(`已开始回溯近 ${days.value} 天录像`);
+        setTimeout(loadStatus, 800);
+      } catch (e) { ElMessage.error(e.message); }
+    }
+    async function toggleDaemon(val) {
+      try {
+        await api('/api/cloud/daemon', { method: 'POST', body: { act: val ? 'on' : 'off', interval: interval.value } });
+        store.daemon = val;
+        ElMessage.success(val ? '自动保存守护已启动' : '自动保存守护已停止');
+      } catch (e) { ElMessage.error(e.message); }
+    }
+    onMounted(async () => {
+      await refreshAll();
+      timer = setInterval(loadStatus, 4000);
+    });
+    onUnmounted(() => clearInterval(timer));
+    const captchaSrc = computed(() => '/api/cloud/captcha-image?t=' + Date.now());
+    return { status, events, days, loading, loginForm, code, icode, importText, interval, busy,
+             loadStatus, loadEvents, refreshAll, doLogin, submitCaptcha, sendSms, submitVerify,
+             doImport, logout, download, backfill, toggleDaemon, captchaSrc, store };
+  },
+  template: `
+  <div>
+    <div class="page-head">
+      <div><div class="title">云端录像</div><div class="desc">直连小米云获取门锁事件录像，下载后保存到本地 / NAS</div></div>
+      <div class="tools"><el-button @click="refreshAll"><el-icon><Refresh /></el-icon>刷新</el-button></div>
+    </div>
+
+    <div v-if="status">
+      <div v-if="status.mi.logged_in" class="panel panel-pad" style="margin-bottom:16px">
+        <div class="panel-title"><span class="bar"></span>小米账号<span class="extra">已登录</span></div>
+        <div class="device-visual">
+          <div class="device-orb"><el-icon><Cloudy /></el-icon></div>
+          <div style="flex:1">
+            <div class="device-name">{{ status.mi.username || '小米账号' }}</div>
+            <div class="device-meta">已连接小米云，可下载云端事件录像</div>
+          </div>
+          <el-switch :model-value="store.daemon" active-text="自动保存守护" @change="toggleDaemon" />
+          <el-button text type="danger" @click="logout">退出登录</el-button>
+        </div>
+      </div>
+
+      <!-- 未登录：登录流程 -->
+      <div v-else class="panel panel-pad" style="margin-bottom:16px">
+        <div class="panel-title"><span class="bar"></span>登录小米账号</div>
+
+        <template v-if="status.login_state.step === 'captcha'">
+          <p style="color:#9aa8c0;font-size:13px">请输入图形验证码：</p>
+          <img :src="captchaSrc" alt="验证码" style="border-radius:10px;border:1px solid rgba(148,170,210,.2);cursor:pointer" @click="loadStatus" />
+          <div style="display:flex;gap:10px;margin-top:12px;max-width:360px">
+            <el-input v-model="code" placeholder="验证码" @keyup.enter="submitCaptcha" />
+            <el-button type="primary" :loading="busy" @click="submitCaptcha">提交</el-button>
+          </div>
+        </template>
+
+        <template v-else-if="status.login_state.step === 'verify'">
+          <p style="color:#9aa8c0;font-size:13px">
+            {{ status.login_state.stage === 'sent' ? '验证码已发送到账号绑定手机，请查收短信。' : '需要二次验证，请先发送短信验证码。' }}
+          </p>
+          <div style="display:flex;gap:10px;margin-top:12px;max-width:420px;flex-wrap:wrap">
+            <el-input v-model="icode" placeholder="图形验证码（如需要）" style="width:180px" />
+            <el-button :loading="busy" @click="sendSms">发送短信验证码</el-button>
+          </div>
+          <div style="display:flex;gap:10px;margin-top:12px;max-width:360px">
+            <el-input v-model="code" placeholder="6 位短信验证码" @keyup.enter="submitVerify" />
+            <el-button type="primary" :loading="busy" @click="submitVerify">验证并登录</el-button>
+          </div>
+        </template>
+
+        <template v-else>
+          <el-tabs>
+            <el-tab-pane label="账号密码登录">
+              <div style="max-width:380px">
+                <el-form label-position="top">
+                  <el-form-item label="小米账号（手机号 / 邮箱）">
+                    <el-input v-model="loginForm.username" placeholder="请输入账号" />
+                  </el-form-item>
+                  <el-form-item label="密码">
+                    <el-input v-model="loginForm.password" type="password" show-password placeholder="密码（已记住可留空）" />
+                  </el-form-item>
+                  <el-button type="primary" :loading="busy" @click="doLogin">登录</el-button>
+                </el-form>
+              </div>
+            </el-tab-pane>
+            <el-tab-pane label="导入 HA 登录态（推荐）">
+              <p style="color:#9aa8c0;font-size:12.5px;line-height:1.8">
+                将 Home Assistant 中 xiaomi_miot 的登录凭证文件
+                <code>/config/.storage/xiaomi_miot/auth-&lt;user_id&gt;-cn.json</code> 全部内容粘贴到下方，可免二次验证。
+              </p>
+              <el-input v-model="importText" type="textarea" :rows="6" placeholder='{"username":"...","service_token":"...","ssecurity":"..."}' />
+              <el-button type="primary" :loading="busy" style="margin-top:12px" @click="doImport">导入并登录</el-button>
+            </el-tab-pane>
+          </el-tabs>
+        </template>
+      </div>
+
+      <!-- 已登录：事件与操作 -->
+      <div v-if="status.mi.logged_in">
+        <div class="panel panel-pad" style="margin-bottom:16px">
+          <div class="filter-bar" style="margin-bottom:0">
+            <span style="color:#9aa8c0;font-size:13px">近</span>
+            <el-input-number v-model="days" :min="1" :max="30" size="small" />
+            <span style="color:#9aa8c0;font-size:13px">天</span>
+            <el-button @click="loadEvents">查询云端</el-button>
+            <el-button type="primary" @click="backfill">回溯下载近 {{ days }} 天</el-button>
+            <span style="color:#6b7994;font-size:12px;margin-left:auto">小米云存储为循环覆盖，过期将无法下载</span>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-pad" style="padding-bottom:4px">
+            <div class="panel-title" style="margin-bottom:6px"><span class="bar"></span>云端事件<span class="extra">{{ events.length }} 条</span></div>
+          </div>
+          <el-table :data="events" v-loading="loading" style="width:100%">
+            <el-table-column prop="time" label="时间" width="180" />
+            <el-table-column prop="event_type" label="事件类型" width="140" />
+            <el-table-column label="fileId" min-width="200">
+              <template #default="{ row }">{{ (row.file_id || '').slice(0, 24) }}…</template>
+            </el-table-column>
+            <el-table-column label="状态" width="100">
+              <template #default="{ row }"><el-tag size="small" :type="row.saved ? 'success' : 'info'">{{ row.saved ? '已保存' : '云端' }}</el-tag></template>
+            </el-table-column>
+            <el-table-column label="操作" width="120">
+              <template #default="{ row }">
+                <el-button size="small" type="primary" text @click="download(row)">{{ row.saved ? '重新下载' : '下载' }}</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+          <el-empty v-if="!events.length && !loading" description="该时间段云端没有事件" />
+        </div>
+
+        <div class="panel panel-pad" style="margin-top:16px">
+          <div class="panel-title"><span class="bar"></span>自动保存守护</div>
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+            <el-switch :model-value="store.daemon" @change="toggleDaemon" />
+            <span style="color:#9aa8c0;font-size:13px">每</span>
+            <el-input-number v-model="interval" :min="15" :max="3600" size="small" />
+            <span style="color:#9aa8c0;font-size:13px">秒检查一次云端新事件并自动下载</span>
+          </div>
+        </div>
+
+        <div class="panel panel-pad" style="margin-top:16px">
+          <div class="panel-title"><span class="bar"></span>任务进度</div>
+          <div v-if="!status.tasks.length" style="color:#6b7994;font-size:13px">暂无任务</div>
+          <div v-for="t in status.tasks" :key="t.ts" class="kv-list">
+            <div class="row">
+              <span class="k">{{ t.name }}</span>
+              <span class="v" :style="{ color: t.status.includes('失败') ? '#ff9aab' : (t.status === '完成' ? '#6ee7c2' : '#ffcf8a') }">{{ t.status }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`,
+};
+
+/* ---------------- 回收站 ---------------- */
+const RecycleView = {
+  setup() {
+    const items = ref([]);
+    const keepDays = ref(30);
+    const loading = ref(true);
+    async function load() {
+      loading.value = true;
+      try { const d = await api('/api/recycle'); items.value = d.items; keepDays.value = d.keep_days; }
+      catch (e) { ElMessage.error(e.message); }
+      finally { loading.value = false; }
+    }
+    async function restore(row) {
+      try {
+        await api('/api/recycle/restore', { method: 'POST', body: { id: row.id } });
+        ElMessage.success('已恢复'); load(); bump();
+      } catch (e) { ElMessage.error(e.message); }
+    }
+    async function purge(row) {
+      try {
+        await ElMessageBox.confirm('彻底删除后无法恢复，确定吗？', '彻底删除', { type: 'warning' });
+        await api('/api/recycle/delete', { method: 'POST', body: { id: row.id } });
+        ElMessage.success('已彻底删除'); load();
+      } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败'); }
+    }
+    onMounted(load);
+    return { items, keepDays, loading, load, restore, purge, fmtSize };
+  },
+  template: `
+  <div v-loading="loading">
+    <div class="page-head">
+      <div><div class="title">回收站</div><div class="desc">删除的录像在此保留 {{ keepDays }} 天，超期自动彻底清理</div></div>
+      <div class="tools"><el-button @click="load"><el-icon><Refresh /></el-icon>刷新</el-button></div>
+    </div>
+    <div class="panel">
+      <el-table :data="items" style="width:100%">
+        <el-table-column prop="orig" label="原文件" min-width="240" show-overflow-tooltip />
+        <el-table-column label="大小" width="110"><template #default="{ row }">{{ fmtSize(row.size) }}</template></el-table-column>
+        <el-table-column prop="deleted_time" label="删除时间" width="180" />
+        <el-table-column label="剩余" width="100"><template #default="{ row }">{{ row.days_left }} 天</template></el-table-column>
+        <el-table-column label="操作" width="180">
+          <template #default="{ row }">
+            <el-button size="small" type="primary" text @click="restore(row)">恢复</el-button>
+            <el-button size="small" type="danger" text @click="purge(row)">彻底删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <el-empty v-if="!items.length" description="回收站是空的" />
+    </div>
+  </div>`,
+};
+
+/* ---------------- 系统设置 ---------------- */
+const SettingsView = {
+  setup() {
+    const cfg = reactive({ system_name: '', save_dir: '', nas_label: '', backfill_days: 3,
+                           notify_web: true, notify_desktop: false, notify_webhook: '' });
+    const info = ref(null);
+    const mi = ref(null);
+    const saving = ref(false);
+    const pw = reactive({ old: '', new: '' });
+    async function load() {
+      try {
+        const d = await api('/api/settings');
+        Object.assign(cfg, d.config); info.value = d.config; mi.value = d.mi;
+      } catch (e) { ElMessage.error(e.message); }
+    }
+    async function save() {
+      saving.value = true;
+      try {
+        const d = await api('/api/settings', { method: 'POST', body: cfg });
+        ElMessage.success('设置已保存');
+        store.system_name = d.config.system_name;
+      } catch (e) { ElMessage.error(e.message); }
+      finally { saving.value = false; }
+    }
+    async function changePw() {
+      try {
+        await api('/api/auth/password', { method: 'POST', body: pw });
+        ElMessage.success('密码已修改');
+        pw.old = pw.new = '';
+      } catch (e) { ElMessage.error(e.message); }
+    }
+    onMounted(load);
+    return { cfg, info, mi, saving, pw, save, changePw, store };
+  },
+  template: `
+  <div>
+    <div class="page-head">
+      <div><div class="title">系统设置</div><div class="desc">系统信息、存储目录、通知与安全设置</div></div>
+    </div>
+    <div class="two-col">
+      <div class="panel panel-pad">
+        <div class="panel-title"><span class="bar"></span>基础配置</div>
+        <el-form label-position="top">
+          <el-form-item label="系统名称">
+            <el-input v-model="cfg.system_name" />
+          </el-form-item>
+          <el-form-item label="录像保存目录（NAS 挂载路径）">
+            <el-input v-model="cfg.save_dir" placeholder="例如 /mnt/nas/SmartLock" />
+          </el-form-item>
+          <el-form-item label="存储名称">
+            <el-input v-model="cfg.nas_label" placeholder="飞牛 NAS" />
+          </el-form-item>
+          <el-form-item label="默认回溯天数">
+            <el-input-number v-model="cfg.backfill_days" :min="1" :max="30" />
+          </el-form-item>
+          <el-form-item label="通知">
+            <el-switch v-model="cfg.notify_web" active-text="站内通知" style="margin-right:18px" />
+            <el-switch v-model="cfg.notify_desktop" active-text="浏览器桌面通知" />
+          </el-form-item>
+          <el-form-item label="Webhook 通知地址（可选）">
+            <el-input v-model="cfg.notify_webhook" placeholder="企业微信 / 钉钉 / 飞书机器人地址" />
+          </el-form-item>
+          <el-button type="primary" :loading="saving" @click="save">保存设置</el-button>
+        </el-form>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:16px">
+        <div class="panel panel-pad">
+          <div class="panel-title"><span class="bar"></span>账号安全</div>
+          <el-form label-position="top">
+            <el-form-item label="当前密码"><el-input v-model="pw.old" type="password" show-password /></el-form-item>
+            <el-form-item label="新密码（至少 4 位）"><el-input v-model="pw.new" type="password" show-password /></el-form-item>
+            <el-button @click="changePw">修改访问密码</el-button>
+          </el-form>
+        </div>
+
+        <div class="panel panel-pad">
+          <div class="panel-title"><span class="bar"></span>系统信息</div>
+          <div class="kv-list" v-if="info">
+            <div class="row"><span class="k">系统版本</span><span class="v">{{ info.version || store.version }}</span></div>
+            <div class="row"><span class="k">指纹设备</span><span class="v">{{ info.did || '未绑定' }}</span></div>
+            <div class="row"><span class="k">设备型号</span><span class="v">{{ info.model || '未设置' }}</span></div>
+            <div class="row"><span class="k">小米账号</span><span class="v">{{ mi && mi.logged_in ? mi.username + '（已登录）' : '未登录' }}</span></div>
+            <div class="row"><span class="k">运行环境</span><span class="v">FastAPI · Python</span></div>
+          </div>
+          <p style="color:#6b7994;font-size:12px;margin-top:12px">
+            小米账号登录请前往 <a href="#/cloud" style="color:#8fb0ff">云端录像</a> 页面。
+          </p>
+        </div>
+      </div>
+    </div>
+  </div>`,
+};
+
+/* ---------------- 运行日志 ---------------- */
+const LogsView = {
+  setup() {
+    const log = ref([]);
+    const tasks = ref([]);
+    const ops = ref([]);
+    const tab = ref('run');
+    let timer = null;
+    async function load() {
+      try { const d = await api('/api/logs'); log.value = d.log; tasks.value = d.tasks; ops.value = d.op_log; }
+      catch (e) { /* ignore */ }
+    }
+    onMounted(() => { load(); timer = setInterval(load, 3000); });
+    onUnmounted(() => clearInterval(timer));
+    function isErr(l) { return /失败|error|异常|traceback/i.test(l); }
+    return { log, tasks, ops, tab, isErr };
+  },
+  template: `
+  <div>
+    <div class="page-head">
+      <div><div class="title">运行日志</div><div class="desc">服务运行状态、任务与操作审计</div></div>
+    </div>
+    <div class="panel panel-pad">
+      <el-tabs v-model="tab">
+        <el-tab-pane label="运行日志" name="run">
+          <div class="log-box">
+            <div v-for="(l, i) in log" :key="i" :class="{ 'ln-err': isErr(l) }">{{ l }}</div>
+            <div v-if="!log.length" style="color:#6b7994">暂无日志</div>
+          </div>
+        </el-tab-pane>
+        <el-tab-pane label="任务" name="tasks">
+          <el-table :data="tasks" style="width:100%">
+            <el-table-column prop="name" label="任务" min-width="200" />
+            <el-table-column label="状态" width="240">
+              <template #default="{ row }">
+                <span :style="{ color: row.status.includes('失败') ? '#ff9aab' : (row.status === '完成' ? '#6ee7c2' : '#ffcf8a') }">{{ row.status }}</span>
+              </template>
+            </el-table-column>
+          </el-table>
+          <el-empty v-if="!tasks.length" description="暂无任务" />
+        </el-tab-pane>
+        <el-tab-pane label="操作日志" name="ops">
+          <el-table :data="ops" style="width:100%">
+            <el-table-column prop="time" label="时间" width="180" />
+            <el-table-column prop="action" label="操作" width="140" />
+            <el-table-column prop="detail" label="详情" show-overflow-tooltip />
+            <el-table-column prop="ip" label="IP" width="150" />
+          </el-table>
+          <el-empty v-if="!ops.length" description="暂无操作记录" />
+        </el-tab-pane>
+      </el-tabs>
+    </div>
+  </div>`,
+};
+
+/* ---------------- 路由与外壳 ---------------- */
+const ROUTES = [
+  { path: '/', label: '监控首页', icon: 'Odometer' },
+  { path: '/videos', label: '录像管理', icon: 'VideoCamera' },
+  { path: '/events', label: '事件记录', icon: 'Bell' },
+  { path: '/storage', label: '存储管理', icon: 'Coin' },
+  { path: '/devices', label: '设备管理', icon: 'Cpu' },
+  { path: '/notifications', label: '消息通知', icon: 'ChatDotRound' },
+  { path: '/cloud', label: '云端录像', icon: 'Cloudy' },
+  { path: '/recycle', label: '回收站', icon: 'Delete' },
+  { path: '/settings', label: '系统设置', icon: 'Setting' },
+  { path: '/logs', label: '运行日志', icon: 'Document' },
+];
+const VIEWS = {
+  '/': DashboardView, '/videos': VideosView, '/events': EventsView, '/storage': StorageView,
+  '/devices': DevicesView, '/notifications': NotificationsView, '/cloud': CloudView,
+  '/recycle': RecycleView, '/settings': SettingsView, '/logs': LogsView,
+};
+
+function parseHash() {
+  let h = (location.hash || '').replace(/^#/, '') || '/';
+  if (h.length > 1 && h.endsWith('/')) h = h.slice(0, -1);
+  const [path] = h.split('?');
+  return path || '/';
+}
+
+const Shell = {
+  setup() {
+    const route = ref(parseHash());
+    const go = (p) => { location.hash = p; };
+    const onHash = () => { route.value = parseHash(); };
+    onMounted(() => window.addEventListener('hashchange', onHash));
+    onUnmounted(() => window.removeEventListener('hashchange', onHash));
+    const current = computed(() => VIEWS[route.value] || DashboardView);
+    const currentRoute = computed(() => ROUTES.find(r => r.path === route.value) || ROUTES[0]);
+    async function logout() {
+      try { await api('/api/auth/logout', { method: 'POST' }); } catch (e) {}
+      store.authed = false;
+    }
+    function openBell() { go('/notifications'); }
+    return { ROUTES, route, go, current, currentRoute, store, logout, openBell };
+  },
+  template: `
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="side-logo">
+        <div class="mark"><el-icon><Lock /></el-icon></div>
+        <div class="txt"><b>{{ store.system_name }}</b><span>Smart Lock Vision</span></div>
+      </div>
+      <div v-for="r in ROUTES" :key="r.path" class="nav-item" :class="{ active: route === r.path }" @click="go(r.path)">
+        <el-icon><component :is="r.icon" /></el-icon><span class="label">{{ r.label }}</span>
+        <span v-if="r.path === '/notifications' && store.unread" class="nav-badge">{{ store.unread }}</span>
+      </div>
+      <div class="side-foot">
+        智能锁视频监控中心<br>v{{ store.version }} · 本地私有部署
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <h1>{{ currentRoute.label }}</h1>
+        <span class="crumbs">智能锁视频监控中心 / {{ currentRoute.label }}</span>
+        <span class="spacer"></span>
+        <div class="icon-btn" @click="openBell" title="消息通知">
+          <el-icon><Bell /></el-icon>
+          <span v-if="store.unread" class="dot"></span>
+        </div>
+        <div class="user-chip">
+          <span class="ava">A</span>
+          <span>管理员</span>
+        </div>
+        <div class="icon-btn" @click="logout" title="退出登录">
+          <el-icon><SwitchButton /></el-icon>
+        </div>
+      </header>
+      <main class="content">
+        <component :is="current" />
+      </main>
+    </div>
+    <player-dialog />
+  </div>`,
+};
+
+/* ---------------- 启动 ---------------- */
+const App = {
+  components: { LoginView, Shell },
+  setup() {
+    const ready = ref(false);
+    async function boot() {
+      try {
+        const s = await fetch('/api/auth/status').then(r => r.json());
+        store.initialized = s.initialized;
+        store.authed = s.authed;
+        store.system_name = s.system_name || store.system_name;
+        store.version = s.version || '';
+      } catch (e) { /* ignore */ }
+      finally { ready.value = true; }
+      if (store.authed) refreshBadges();
+    }
+    function onLogin() { store.authed = true; refreshBadges(); }
+    onMounted(boot);
+    return { ready, store, onLogin };
+  },
+  template: `
+  <div v-if="!ready" style="height:100vh;display:flex;align-items:center;justify-content:center;color:#6b7994">
+    正在加载…
+  </div>
+  <login-view v-else-if="!store.authed" @done="onLogin" />
+  <shell v-else />`,
+};
+
+const app = createApp(App);
+app.use(ElementPlus);
+for (const [name, comp] of Object.entries(ElementPlusIconsVue)) {
+  app.component(name, comp);
+}
+app.component('player-dialog', PlayerDialog);
+app.mount('#app');

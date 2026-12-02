@@ -1,0 +1,584 @@
+"""FastAPI 入口：认证、监控首页、录像/事件/存储/设备/通知/设置等接口。"""
+import csv
+import io
+import os
+import tempfile
+import time
+import urllib.parse
+import zipfile
+from datetime import date, datetime, timedelta
+
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
+
+from . import auth, cloud as cloudsvc, media
+from .config import APP_DIR, CONF, conf_update, ensure_dirs
+
+APP_VERSION = "2.0.0"
+WEB_DIR = os.path.join(APP_DIR, "web")
+
+app = FastAPI(title="智能锁视频监控中心", version=APP_VERSION, docs_url="/api/docs")
+
+
+@app.on_event("startup")
+def _startup():
+    ensure_dirs()
+    try:
+        media.meta_backfill()
+    except Exception:
+        pass
+    cloudsvc.start_background()
+
+
+# ---------------- 鉴权 ----------------
+
+def authed(request: Request):
+    auth.require_auth(request)
+
+
+def _login_response(token: str, payload: dict):
+    resp = JSONResponse(payload)
+    resp.set_cookie(auth.COOKIE_NAME, token, httponly=True, samesite="lax",
+                    max_age=auth.SESSION_TTL)
+    return resp
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request):
+    return {
+        "initialized": auth.initialized(),
+        "authed": auth.is_authed(auth.session_token(request)),
+        "system_name": CONF.get("system_name", "智能锁视频监控中心"),
+        "version": APP_VERSION,
+    }
+
+
+@app.post("/api/auth/setup")
+def auth_setup(payload: dict = Body(...)):
+    if auth.initialized():
+        raise HTTPException(400, "系统已初始化")
+    pw = str(payload.get("password") or "")
+    pw2 = str(payload.get("password2") or "")
+    if len(pw) < 4:
+        raise HTTPException(400, "密码至少 4 位")
+    if pw != pw2:
+        raise HTTPException(400, "两次输入的密码不一致")
+    auth.set_password(pw)
+    media.op_log("初始化", "设置访问密码")
+    return _login_response(auth.create_session(), {"ok": True})
+
+
+@app.post("/api/auth/login")
+def auth_login(request: Request, payload: dict = Body(...)):
+    if not auth.initialized():
+        raise HTTPException(400, "系统尚未初始化")
+    if str(payload.get("password") or "") != CONF.get("web_password"):
+        media.op_log("登录失败", "密码错误", request.client.host if request.client else "")
+        raise HTTPException(401, "密码错误")
+    media.op_log("登录成功", "", request.client.host if request.client else "")
+    return _login_response(auth.create_session(), {"ok": True})
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request):
+    auth.drop_session(auth.session_token(request))
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(auth.COOKIE_NAME)
+    return resp
+
+
+@app.post("/api/auth/password", dependencies=[Depends(authed)])
+def auth_password(payload: dict = Body(...)):
+    if str(payload.get("old") or "") != CONF.get("web_password"):
+        raise HTTPException(400, "当前密码错误")
+    pw = str(payload.get("new") or "")
+    if len(pw) < 4:
+        raise HTTPException(400, "新密码至少 4 位")
+    auth.set_password(pw)
+    media.op_log("修改密码", "")
+    return {"ok": True}
+
+
+# ---------------- 监控首页 ----------------
+
+def _today():
+    return time.strftime("%Y-%m-%d")
+
+
+@app.get("/api/dashboard", dependencies=[Depends(authed)])
+def dashboard():
+    videos = media.list_saved()
+    today = _today()
+    today_videos = [v for v in videos if v["prod_day"] == today]
+    storage = media.storage_stats()
+    device = cloudsvc.device_status()
+    recording = cloudsvc.recording_state()
+    unread = media.notifications_list()[1]
+
+    trend = []
+    for i in range(6, -1, -1):
+        d = (date.today() - timedelta(days=i)).strftime("%Y-%m-%d")
+        trend.append({"day": d, "label": d[5:], "count": sum(1 for v in videos if v["prod_day"] == d)})
+
+    return {
+        "device": device,
+        "stats": {
+            "today_videos": len(today_videos),
+            "today_events": len(today_videos),
+            "total_videos": len(videos),
+            "total_size": sum(v["size"] for v in videos),
+            "total_size_text": media.human_size(sum(v["size"] for v in videos)),
+            "recycle_count": storage["recycle_count"],
+            "unread": unread,
+        },
+        "storage": storage,
+        "recording": recording,
+        "latest_video": videos[0] if videos else None,
+        "recent_events": videos[:6],
+        "trend": trend,
+        "system": {
+            "name": CONF.get("system_name", "智能锁视频监控中心"),
+            "version": APP_VERSION,
+            "uptime": int(time.time() - cloudsvc.START_TS),
+            "mi_logged_in": cloudsvc.is_logged_in(),
+            "nas_connected": storage["connected"],
+            "ffmpeg": bool(__import__("shutil").which("ffmpeg")),
+        },
+        "tasks": cloudsvc.tasks_snapshot(),
+    }
+
+
+# ---------------- 录像 / 事件 ----------------
+
+def _paginate(items, page, page_size):
+    page = max(1, int(page or 1))
+    page_size = max(1, min(500, int(page_size or 60)))
+    start = (page - 1) * page_size
+    return items[start:start + page_size], {"page": page, "page_size": page_size,
+                                            "total": len(items),
+                                            "pages": max(1, (len(items) + page_size - 1) // page_size)}
+
+
+@app.get("/api/videos", dependencies=[Depends(authed)])
+def videos(date_: str = Query("", alias="date"), date_from: str = "", date_to: str = "",
+           category: str = "", q: str = "", page: int = 1, page_size: int = 60):
+    items = media.query_videos(date_, date_from, date_to, category, q)
+    page_items, meta_info = _paginate(items, page, page_size)
+    return {**meta_info, "items": page_items, "categories": media.CATEGORY_LABELS}
+
+
+@app.get("/api/video", dependencies=[Depends(authed)])
+def video_detail(rel: str):
+    item = media.find_saved(rel)
+    if not item:
+        raise HTTPException(404, "录像不存在")
+    items = media.list_saved()
+    idx = next((i for i, x in enumerate(items) if x["rel"] == rel), None)
+    prev = items[idx + 1]["rel"] if idx is not None and idx + 1 < len(items) else None
+    nxt = items[idx - 1]["rel"] if idx is not None and idx > 0 else None
+    return {"item": item, "prev": prev, "next": nxt}
+
+
+@app.get("/api/events", dependencies=[Depends(authed)])
+def events(date_: str = Query("", alias="date"), date_from: str = "", date_to: str = "",
+           category: str = "", q: str = "", page: int = 1, page_size: int = 50):
+    items = media.query_videos(date_, date_from, date_to, category, q)
+    page_items, meta_info = _paginate(items, page, page_size)
+    out = []
+    for x in page_items:
+        out.append({
+            "id": x["rel"], "rel": x["rel"], "time": x["event_time"],
+            "prod_day": x["prod_day"], "type": x["event_label"], "category": x["category"],
+            "duration": x["duration"], "size": x["size"], "size_text": media.human_size(x["size"]),
+            "thumb_url": x["thumb_url"], "status": "已归档", "note": "",
+        })
+    return {**meta_info, "items": out, "categories": media.CATEGORY_LABELS}
+
+
+@app.post("/api/videos/delete", dependencies=[Depends(authed)])
+def videos_delete(payload: dict = Body(...)):
+    rels = payload.get("rels") or []
+    ok, failed = 0, []
+    for rel in rels:
+        try:
+            media.move_to_recycle(rel)
+            ok += 1
+        except Exception as e:
+            failed.append({"rel": rel, "error": str(e)[:120]})
+    media.op_log("删除录像", f"成功 {ok} 个，失败 {len(failed)} 个")
+    return {"ok": ok, "failed": failed}
+
+
+@app.post("/api/videos/share", dependencies=[Depends(authed)])
+def videos_share(payload: dict = Body(...)):
+    rel = payload.get("rel") or ""
+    hours = int(payload.get("hours") or 24)
+    try:
+        token = media.create_share(rel, hours)
+    except Exception as e:
+        raise HTTPException(400, str(e))
+    media.op_log("生成分享链接", rel)
+    return {"token": token, "url": f"/share/{token}", "expire_hours": hours}
+
+
+@app.post("/api/videos/zip", dependencies=[Depends(authed)])
+def videos_zip(payload: dict = Body(...)):
+    rels = payload.get("rels") or []
+    if not rels:
+        raise HTTPException(400, "请选择要下载的录像")
+    tmp = tempfile.NamedTemporaryFile(prefix="lockvideos_", suffix=".zip", delete=False)
+    tmp.close()
+    with zipfile.ZipFile(tmp.name, "w", zipfile.ZIP_STORED) as zf:
+        for rel in rels:
+            try:
+                p = media.safe_join(rel)
+                if os.path.isfile(p):
+                    zf.write(p, arcname=rel.replace("/", "_"))
+            except Exception:
+                continue
+    media.op_log("批量下载", f"{len(rels)} 个录像")
+    return FileResponse(tmp.name, filename=f"lock_videos_{time.strftime('%Y%m%d_%H%M%S')}.zip",
+                        media_type="application/zip", background=BackgroundTask(os.remove, tmp.name))
+
+
+@app.get("/api/videos/export", dependencies=[Depends(authed)])
+def videos_export():
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["产生时间", "事件类型", "文件名", "相对路径", "时长(秒)", "大小(字节)",
+                "保存时间", "云端fileId", "记录来源"])
+    for i in media.list_saved():
+        w.writerow([i["event_time"], i["event_label"], i["name"], i["rel"],
+                    i.get("duration") or "", i["size"], i["saved_time"],
+                    i.get("file_id") or "", i.get("source") or ""])
+    data = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    return Response(data, media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="lock_videos.csv"'})
+
+
+# ---------------- 媒体文件 ----------------
+
+@app.get("/media/{rel:path}")
+def media_file(rel: str, request: Request):
+    auth.require_auth(request)
+    try:
+        p = media.safe_join(urllib.parse.unquote(rel))
+    except Exception:
+        raise HTTPException(400, "非法路径")
+    if not os.path.isfile(p):
+        raise HTTPException(404, "文件不存在")
+    ext = os.path.splitext(p)[1].lower()
+    ctype = {".mp4": "video/mp4", ".ts": "video/mp2t"}.get(ext, "application/octet-stream")
+    return FileResponse(p, media_type=ctype)
+
+
+@app.get("/download/{rel:path}")
+def download_file(rel: str, request: Request):
+    auth.require_auth(request)
+    try:
+        p = media.safe_join(urllib.parse.unquote(rel))
+    except Exception:
+        raise HTTPException(400, "非法路径")
+    if not os.path.isfile(p):
+        raise HTTPException(404, "文件不存在")
+    media.op_log("下载录像", rel)
+    return FileResponse(p, filename=os.path.basename(p), media_type="application/octet-stream")
+
+
+@app.get("/thumb")
+def thumb(f: str, request: Request):
+    auth.require_auth(request)
+    tp = media.ensure_thumb(urllib.parse.unquote(f))
+    if tp:
+        return FileResponse(tp, media_type="image/jpeg",
+                            headers={"Cache-Control": "public, max-age=86400"})
+    return Response(media.PLACEHOLDER_SVG, media_type="image/svg+xml")
+
+
+@app.get("/share/{token}", response_class=HTMLResponse)
+def share_page(token: str):
+    item = media.resolve_share(token)
+    if not item:
+        return HTMLResponse("<h2 style='font-family:sans-serif;padding:40px'>链接已失效或已过期</h2>", status_code=404)
+    rel = item["rel"]
+    q = urllib.parse.quote(rel)
+    expire = media.fmt_dt(item["expire"])
+    return f"""<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>录像分享</title>
+<style>body{{margin:0;background:#0b0f17;color:#e6ecf7;font-family:system-ui,sans-serif}}
+.wrap{{max-width:860px;margin:6vh auto;padding:0 16px}}video{{width:100%;border-radius:14px;background:#000;box-shadow:0 20px 60px rgba(0,0,0,.5)}}
+h2{{font-weight:600}}p{{color:#8b98ad}}</style></head>
+<body><div class="wrap"><h2>智能锁录像分享</h2>
+<video controls autoplay src="/share-media/{token}"></video>
+<p>文件名：{rel} · 有效期至 {expire}</p></div></body></html>"""
+
+
+@app.get("/share-media/{token}")
+def share_media(token: str):
+    item = media.resolve_share(token)
+    if not item:
+        raise HTTPException(404, "链接已失效")
+    p = media.safe_join(item["rel"])
+    if not os.path.isfile(p):
+        raise HTTPException(404, "文件不存在")
+    ext = os.path.splitext(p)[1].lower()
+    ctype = {".mp4": "video/mp4", ".ts": "video/mp2t"}.get(ext, "application/octet-stream")
+    return FileResponse(p, media_type=ctype)
+
+
+# ---------------- 存储管理 ----------------
+
+@app.get("/api/storage", dependencies=[Depends(authed)])
+def storage():
+    return {"stats": media.storage_stats(), "logs": media.storage_logs(120),
+            "config": {"retention_days": int(CONF.get("retention_days", 30)),
+                       "space_warn_percent": int(CONF.get("space_warn_percent", 90)),
+                       "keep_recycle_days": int(CONF.get("keep_recycle_days", 30))}}
+
+
+@app.post("/api/storage/cleanup", dependencies=[Depends(authed)])
+def storage_cleanup(payload: dict = Body(default={})):
+    moved = media.cleanup_expired(payload.get("days"))
+    return {"moved": moved}
+
+
+@app.post("/api/storage/integrity", dependencies=[Depends(authed)])
+def storage_integrity():
+    return media.integrity_check()
+
+
+@app.post("/api/storage/config", dependencies=[Depends(authed)])
+def storage_config(payload: dict = Body(...)):
+    conf_update(retention_days=int(payload.get("retention_days") or 30),
+                space_warn_percent=int(payload.get("space_warn_percent") or 90),
+                keep_recycle_days=int(payload.get("keep_recycle_days") or 30))
+    media.op_log("修改存储策略", str(payload))
+    return {"ok": True}
+
+
+# ---------------- 设备管理 ----------------
+
+@app.get("/api/devices", dependencies=[Depends(authed)])
+def devices(scan: bool = False):
+    current = cloudsvc.device_status()
+    lst = []
+    error = ""
+    if cloudsvc.is_logged_in():
+        try:
+            lst = [{"did": str(d.get("did")), "name": d.get("name") or "智能锁",
+                    "model": d.get("model") or "", "online": bool(d.get("isOnline") or d.get("online")),
+                    "firmware": cloudsvc._firmware(d)} for d in cloudsvc.list_devices(force=scan)]
+        except Exception as e:
+            error = str(e)[:160]
+    return {"current": current, "devices": lst, "error": error,
+            "logged_in": cloudsvc.is_logged_in()}
+
+
+@app.post("/api/devices/pick", dependencies=[Depends(authed)])
+def device_pick(payload: dict = Body(...)):
+    conf_update(did=str(payload.get("did") or ""), model=str(payload.get("model") or ""))
+    media.op_log("选择设备", f"{CONF.get('model')} {CONF.get('did')}")
+    return {"ok": True, "device": cloudsvc.device_status()}
+
+
+@app.post("/api/devices/test", dependencies=[Depends(authed)])
+def device_test():
+    if not cloudsvc.is_logged_in():
+        return {"ok": False, "message": "小米账号未登录"}
+    try:
+        lst = cloudsvc.list_devices(force=True)
+        return {"ok": True, "count": len(lst), "message": f"连接正常，账号下 {len(lst)} 台设备"}
+    except Exception as e:
+        return {"ok": False, "message": str(e)[:160]}
+
+
+# ---------------- 小米云 ----------------
+
+@app.get("/api/cloud/status", dependencies=[Depends(authed)])
+def cloud_status():
+    return {"mi": cloudsvc.mi_status(), "login_state": cloudsvc.login_state(),
+            "device": cloudsvc.device_status(), "tasks": cloudsvc.tasks_snapshot(),
+            "daemon": bool(CONF.get("autodl")),
+            "interval": int(CONF.get("poll_interval", 60))}
+
+
+@app.get("/api/cloud/events", dependencies=[Depends(authed)])
+def cloud_events(days: int = 7):
+    try:
+        return {"items": cloudsvc.cloud_events_view(days=days)}
+    except Exception as e:
+        raise HTTPException(400, str(e)[:200])
+
+
+@app.get("/api/cloud/captcha-image")
+def cloud_captcha_image(request: Request):
+    auth.require_auth(request)
+    data = cloudsvc.captcha_bytes()
+    if not data:
+        raise HTTPException(404, "没有验证码")
+    return Response(data, media_type="image/png")
+
+
+@app.post("/api/cloud/login", dependencies=[Depends(authed)])
+def cloud_login(payload: dict = Body(...)):
+    return cloudsvc.login(payload.get("username", ""), payload.get("password", ""))
+
+
+@app.post("/api/cloud/captcha", dependencies=[Depends(authed)])
+def cloud_captcha(payload: dict = Body(...)):
+    return cloudsvc.login_captcha(payload.get("code", ""))
+
+
+@app.post("/api/cloud/verify-send", dependencies=[Depends(authed)])
+def cloud_verify_send(payload: dict = Body(default={})):
+    return cloudsvc.verify_send(payload.get("icode"))
+
+
+@app.post("/api/cloud/verify-submit", dependencies=[Depends(authed)])
+def cloud_verify_submit(payload: dict = Body(...)):
+    return cloudsvc.verify_submit(payload.get("code", ""))
+
+
+@app.post("/api/cloud/import", dependencies=[Depends(authed)])
+def cloud_import(payload: dict = Body(...)):
+    try:
+        cloudsvc.import_auth(payload.get("auth", ""))
+        return {"ok": True, "message": "已导入登录态"}
+    except Exception as e:
+        raise HTTPException(400, str(e)[:200])
+
+
+@app.post("/api/cloud/logout", dependencies=[Depends(authed)])
+def cloud_logout():
+    cloudsvc.logout()
+    return {"ok": True}
+
+
+@app.post("/api/cloud/download", dependencies=[Depends(authed)])
+def cloud_download(payload: dict = Body(...)):
+    ev = {"fileId": payload.get("file_id"), "createTime": int(payload.get("create_ts") or 0)}
+    cloudsvc.run_task(f"下载 {str(ev['fileId'])[:12]}…", lambda: cloudsvc.download_one(ev))
+    return {"ok": True}
+
+
+@app.post("/api/cloud/backfill", dependencies=[Depends(authed)])
+def cloud_backfill(payload: dict = Body(...)):
+    days = int(payload.get("days") or CONF.get("backfill_days", 7))
+    conf_update(backfill_days=days)
+
+    def job():
+        events = cloudsvc.list_events(days=days, limit=500)
+        cloudsvc.elog(f"回溯 {days} 天: 共 {len(events)} 条")
+        for e in events:
+            try:
+                cloudsvc.download_one(e)
+            except Exception as ex:
+                cloudsvc.elog(f"回溯失败 {str(e.get('fileId'))[:12]}: {ex}")
+    cloudsvc.run_task(f"回溯下载 {days} 天", job)
+    return {"ok": True, "days": days}
+
+
+@app.post("/api/cloud/daemon", dependencies=[Depends(authed)])
+def cloud_daemon(payload: dict = Body(...)):
+    act = payload.get("act")
+    conf_update(autodl=(act == "on"),
+                poll_interval=int(payload.get("interval") or CONF.get("poll_interval", 60)))
+    cloudsvc.ensure_daemon()
+    media.op_log("自动保存守护", "启动" if CONF["autodl"] else "停止")
+    return {"ok": True, "daemon": CONF["autodl"]}
+
+
+@app.post("/api/cloud/meta-enrich", dependencies=[Depends(authed)])
+def cloud_meta_enrich():
+    def job():
+        media.meta_backfill()
+        n = cloudsvc.meta_enrich(30)
+        cloudsvc.elog(f"元数据补全完成，新增 fileId {n} 条")
+    cloudsvc.run_task("补全视频元数据", job)
+    return {"ok": True}
+
+
+# ---------------- 通知 / 回收站 / 日志 / 设置 ----------------
+
+@app.get("/api/notifications", dependencies=[Depends(authed)])
+def notifications():
+    items, unread = media.notifications_list()
+    return {"items": items, "unread": unread}
+
+
+@app.post("/api/notifications/read", dependencies=[Depends(authed)])
+def notifications_read(payload: dict = Body(default={})):
+    media.notifications_mark(payload.get("ids"), bool(payload.get("all")))
+    return {"ok": True}
+
+
+@app.post("/api/notifications/clear", dependencies=[Depends(authed)])
+def notifications_clear():
+    media.notifications_clear()
+    return {"ok": True}
+
+
+@app.get("/api/recycle", dependencies=[Depends(authed)])
+def recycle():
+    media.purge_recycle()
+    return {"items": media.recycle_list(), "keep_days": int(CONF.get("keep_recycle_days", 30))}
+
+
+@app.post("/api/recycle/restore", dependencies=[Depends(authed)])
+def recycle_restore(payload: dict = Body(...)):
+    try:
+        media.restore_from_recycle(payload.get("id", ""))
+    except Exception as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/recycle/delete", dependencies=[Depends(authed)])
+def recycle_delete(payload: dict = Body(...)):
+    try:
+        media.permanent_delete(payload.get("id", ""))
+    except Exception as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@app.get("/api/logs", dependencies=[Depends(authed)])
+def logs():
+    return {"log": cloudsvc.logs(200), "tasks": cloudsvc.tasks_snapshot(),
+            "op_log": media.runtime_load("op_log", [])[:120]}
+
+
+@app.get("/api/settings", dependencies=[Depends(authed)])
+def settings_get():
+    safe = {k: v for k, v in CONF.items() if k not in ("web_password", "mi_client_id")}
+    return {"config": safe, "mi": cloudsvc.mi_status(), "login_state": cloudsvc.login_state()}
+
+
+@app.post("/api/settings", dependencies=[Depends(authed)])
+def settings_set(payload: dict = Body(...)):
+    allowed = ("system_name", "did", "model", "save_dir", "nas_label",
+               "backfill_days", "notify_web", "notify_desktop", "notify_webhook")
+    update = {k: payload[k] for k in allowed if k in payload}
+    if "save_dir" in update and update["save_dir"]:
+        os.makedirs(update["save_dir"], exist_ok=True)
+    conf_update(**update)
+    media.op_log("修改系统设置", str({k: update[k] for k in update if k != "notify_webhook"}))
+    return {"ok": True, "config": {k: v for k, v in CONF.items() if k not in ("web_password", "mi_client_id")}}
+
+
+# ---------------- 前端静态文件 ----------------
+
+app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return FileResponse(os.path.join(WEB_DIR, "index.html"))
+
+
+@app.exception_handler(HTTPException)
+def http_exc_handler(request: Request, exc: HTTPException):
+    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)

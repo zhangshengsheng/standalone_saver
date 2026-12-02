@@ -1,0 +1,29 @@
+# ===== 私有配置与凭证（严禁提交） =====
+web_config.json
+mi_cloud_auth.json
+daemon_state.json
+notifications.json
+storage_log.json
+shares.json
+op_log.json
+
+# ===== 录像与运行产物 =====
+lock_videos/
+lock_videos_web/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+.state.json
+.thumbs/
+recycle_bin/
+*.ts
+
+# ===== 开发环境 =====
+.venv/
+venv/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+data/
