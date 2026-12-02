@@ -697,7 +697,7 @@ const StorageView = {
     const data = ref(null);
     const loading = ref(true);
     const saving = ref(false);
-    const cfg = reactive({ retention_days: 30, space_warn_percent: 90, keep_recycle_days: 30 });
+    const cfg = reactive({ retention_days: 0, space_warn_percent: 90, keep_recycle_days: 30 });
     const integrity = ref(null);
     const integrityOpen = ref(false);
 
@@ -719,6 +719,7 @@ const StorageView = {
       finally { saving.value = false; }
     }
     async function cleanup() {
+      if (cfg.retention_days <= 0) { ElMessage.info('当前为永久保存模式，不会自动清理'); return; }
       try {
         await ElMessageBox.confirm(`将把超过 ${cfg.retention_days} 天的录像移入回收站，是否继续？`, '立即清理', { type: 'warning' });
         const r = await api('/api/storage/cleanup', { method: 'POST', body: { days: cfg.retention_days } });
@@ -769,8 +770,8 @@ const StorageView = {
           <div class="panel-title"><span class="bar"></span>存储策略</div>
           <el-form label-position="left" label-width="140px">
             <el-form-item label="录像保留天数">
-              <el-input-number v-model="cfg.retention_days" :min="1" :max="3650" />
-              <span style="margin-left:10px;color:#6b7994;font-size:12px">超过后自动移入回收站</span>
+              <el-input-number v-model="cfg.retention_days" :min="0" :max="3650" />
+              <span style="margin-left:10px;color:#6b7994;font-size:12px">0 = 永久保存；大于 0 时超期自动移入回收站</span>
             </el-form-item>
             <el-form-item label="空间告警阈值">
               <el-input-number v-model="cfg.space_warn_percent" :min="50" :max="99" />
@@ -781,7 +782,7 @@ const StorageView = {
             </el-form-item>
             <el-form-item>
               <el-button type="primary" :loading="saving" @click="save">保存策略</el-button>
-              <el-button @click="cleanup"><el-icon><Delete /></el-icon>立即清理过期录像</el-button>
+              <el-button @click="cleanup" :disabled="cfg.retention_days <= 0"><el-icon><Delete /></el-icon>立即清理过期录像</el-button>
               <el-button @click="checkIntegrity"><el-icon><CircleCheck /></el-icon>完整性检查</el-button>
             </el-form-item>
           </el-form>
@@ -790,6 +791,7 @@ const StorageView = {
           </div>
           <div style="color:#6b7994;font-size:12px;margin-top:8px">
             已用 {{ data.stats.used_text }} / 共 {{ data.stats.total_text }} ·
+            当前策略：{{ cfg.retention_days > 0 ? '保留 ' + cfg.retention_days + ' 天' : '永久保存（不自动清理）' }} ·
             {{ data.stats.warning ? '空间不足，建议清理' : '空间充足' }}
           </div>
         </div>

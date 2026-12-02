@@ -372,7 +372,7 @@ def share_media(token: str):
 @app.get("/api/storage", dependencies=[Depends(authed)])
 def storage():
     return {"stats": media.storage_stats(), "logs": media.storage_logs(120),
-            "config": {"retention_days": int(CONF.get("retention_days", 30)),
+            "config": {"retention_days": int(CONF.get("retention_days", 0)),
                        "space_warn_percent": int(CONF.get("space_warn_percent", 90)),
                        "keep_recycle_days": int(CONF.get("keep_recycle_days", 30))}}
 
@@ -390,10 +390,11 @@ def storage_integrity():
 
 @app.post("/api/storage/config", dependencies=[Depends(authed)])
 def storage_config(payload: dict = Body(...)):
-    conf_update(retention_days=int(payload.get("retention_days") or 30),
+    rd = payload.get("retention_days")
+    conf_update(retention_days=int(rd) if rd is not None else 0,
                 space_warn_percent=int(payload.get("space_warn_percent") or 90),
                 keep_recycle_days=int(payload.get("keep_recycle_days") or 30))
-    media.op_log("修改存储策略", str(payload))
+    media.op_log("修改存储策略", f"保留 {'永久' if int(rd or 0) <= 0 else str(rd) + ' 天'}")
     return {"ok": True}
 
 

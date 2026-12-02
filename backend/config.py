@@ -31,7 +31,7 @@ DEFAULT_CONF = {
     "system_name": "智能锁视频监控中心",
     "nas_label": "飞牛 NAS",
     # 存储策略
-    "retention_days": 30,
+    "retention_days": 0,  # 0 表示永久保存，不自动清理
     "keep_recycle_days": 30,
     "space_warn_percent": 90,
     # 通知

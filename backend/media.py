@@ -462,6 +462,7 @@ def storage_stats():
     recycle_items = recycle_load()
     recycle_size = sum(x.get("size") or 0 for x in recycle_items)
     warn = int(CONF.get("space_warn_percent", 90))
+    days = int(CONF.get("retention_days", 0))
     percent = round(used / total * 100, 1) if total else 0
     return {
         "save_dir": root,
@@ -470,7 +471,8 @@ def storage_stats():
         "percent": percent,
         "recordings_size": rec_size, "recordings_count": rec_count,
         "recycle_size": recycle_size, "recycle_count": len(recycle_items),
-        "retention_days": int(CONF.get("retention_days", 30)),
+        "retention_days": days,
+        "retention_forever": days <= 0,
         "space_warn_percent": warn,
         "warning": percent >= warn,
         "total_text": human_size(total), "used_text": human_size(used),
@@ -481,8 +483,10 @@ def storage_stats():
 
 
 def cleanup_expired(days=None):
-    """把超过保留期的录像移入回收站，返回处理数量。"""
-    days = int(days if days is not None else CONF.get("retention_days", 30))
+    """把超过保留期的录像移入回收站；0 表示永久保存，不清理。"""
+    days = int(days if days is not None else CONF.get("retention_days", 0))
+    if days <= 0:
+        return 0
     cutoff = time.time() - days * 86400
     moved = 0
     for item in list_saved():
