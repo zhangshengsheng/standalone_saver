@@ -213,6 +213,12 @@ class MiCloud:
                 return {"status": "captcha", "img": self.captcha_img}
             return {"status": "error", "message": "验证码获取失败，请稍后重试"}
         if auth.get("notificationUrl"):
+            # 中间态响应可能已带 ssecurity/userId（与 xiaomi_miot 行为一致），先保存下来，
+            # 验证通过后即可直接使用，避免「拿到 serviceToken 却补不到 ssecurity」。
+            if auth.get("ssecurity"):
+                self.ssecurity = auth["ssecurity"]
+            if auth.get("userId"):
+                self.user_id = str(auth["userId"])
             ntf = auth["notificationUrl"]
             if ntf.startswith("/"):
                 ntf = ACCOUNT_BASE + ntf
@@ -290,6 +296,9 @@ class MiCloud:
                 self.sms_sent = True
                 self.captcha_ick = None
                 return {"status": "sms_sent"}
+            if sdata.get("code") == 70022:
+                return {"status": "error",
+                        "message": "小米限制：今日验证码发送次数已达上限，请明天再试（不要频繁重发，可能延长限制）"}
             if sdata.get("code") == 87001 and sdata.get("captchaUrl"):
                 if self._get_captcha(sdata["captchaUrl"]):
                     return {"status": "sms_captcha", "img": self.captcha_img,
@@ -307,9 +316,9 @@ class MiCloud:
         channel = "Phone" if flag == 4 else "Email"
         try:
             vdata = {}
-            # trust=true 让小米记住这台设备，后续重登不再触发新验证；
-            # 若被拒绝（部分账号要求 trust=false）再用同一个验证码重试一次
-            for trust in ("true", "false"):
+            # 与 xiaomi_miot 一致：先用 trust=false 完成本次验证（兼容性最好）；
+            # 若被拒绝再用 trust=true 重试同一验证码
+            for trust in ("false", "true"):
                 rsp = self._req(
                     ACCOUNT_BASE + f"/identity/auth/verify{channel}?" +
                     urllib.parse.urlencode({"_dc": int(time.time() * 1000)}),
@@ -355,18 +364,31 @@ class MiCloud:
             # 2) 若返回 location 则跟随跳转并再查一次
             # 3) 绝不重提密码（会重新触发二次验证）
             if not self.ssecurity:
+                # 与 xiaomi_miot 一致：验证通过后重新 serviceLogin，通常直接返回 ssecurity
                 auth = self._service_login()
                 diag.append(f"svcLogin:code={auth.get('code')},sec={'Y' if auth.get('ssecurity') else 'N'},loc={'Y' if auth.get('location') else 'N'}"
                             f",body={json.dumps({k: v for k, v in auth.items() if k != 'notificationUrl'}, ensure_ascii=False)[:180]}")
-                if not auth.get("ssecurity") and auth.get("location"):
+                if not auth.get("ssecurity"):
+                    # serviceLogin 未直接返回 ssecurity：用同一设备指纹补一次密码登录换回 ssecurity。
+                    # 若小米再次下发 notificationUrl，则交回前端重新验证，避免死循环。
+                    auth2 = self._auth2(self.username, self.password)
+                    diag.append(f"auth2:code={auth2.get('code')},sec={'Y' if auth2.get('ssecurity') else 'N'}"
+                                f",loc={'Y' if auth2.get('location') else 'N'}"
+                                f",ntf={'Y' if auth2.get('notificationUrl') else 'N'}")
+                    if auth2.get("ssecurity"):
+                        auth = auth2
+                    elif auth2.get("notificationUrl"):
+                        ntf = auth2["notificationUrl"]
+                        self.verify_url = ntf if ntf.startswith("http") else ACCOUNT_BASE + ntf
+                        self.identity_session = None
+                        self.sms_sent = False
+                        return {"status": "verify",
+                                "message": "验证码已通过，但小米仍要求二次验证（诊断: " + " | ".join(diag) + "）——请重新发送验证码"}
+                    else:
+                        auth = auth2
+                if auth.get("location"):
                     self._req(auth["location"])
-                    diag.append("followedSvcLoc=Y")
-                    auth = self._service_login()
-                    diag.append(f"svcLogin2:code={auth.get('code')},sec={'Y' if auth.get('ssecurity') else 'N'}")
-                # 【重要】验证通过后绝不能再提交一次密码（serviceLoginAuth2）。
-                # xiaomi_miot 源码注释原话：「calling `_login_step2()` would re-submit
-                # the password and can re-trigger verification」。这正是我们之前
-                # 「验证码明明通过、却又跳出二次验证」的死循环根源。
+                    diag.append("followedLoc=Y")
                 self.ssecurity = auth.get("ssecurity") or self.ssecurity or ""
             self.service_token = self.cookies.get("serviceToken", self.service_token)
             self.ssecurity = auth.get("ssecurity") or self.ssecurity or ""
