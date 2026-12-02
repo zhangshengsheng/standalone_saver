@@ -90,26 +90,60 @@ const LoginView = {
   emits: ['done'],
   setup(props, { emit }) {
     const initialized = ref(store.initialized);
-    const form = reactive({ password: '', password2: '' });
+    const form = reactive({ password: '', password2: '', captcha: '' });
     const loading = ref(false);
+    const needCaptcha = ref(false);
+    const captchaSrc = ref('');
+    const errMsg = ref('');
+    const banLeft = ref(0);
+    let timer = null;
+
+    function refreshCaptcha() { captchaSrc.value = '/api/auth/captcha?t=' + Date.now(); }
+    function startBan(sec) {
+      banLeft.value = sec;
+      clearInterval(timer);
+      timer = setInterval(() => {
+        banLeft.value -= 1;
+        if (banLeft.value <= 0) { clearInterval(timer); banLeft.value = 0; errMsg.value = ''; }
+      }, 1000);
+    }
     async function submit() {
+      if (loading.value || banLeft.value > 0) return;
+      errMsg.value = '';
       loading.value = true;
       try {
         if (!initialized.value) {
           if (form.password !== form.password2) throw new Error('两次输入的密码不一致');
           await api('/api/auth/setup', { method: 'POST', body: { password: form.password, password2: form.password2 } });
         } else {
-          await api('/api/auth/login', { method: 'POST', body: { password: form.password } });
+          const body = { password: form.password };
+          if (needCaptcha.value) body.captcha = form.captcha;
+          const r = await fetch('/api/auth/login', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+          });
+          const j = await r.json().catch(() => ({}));
+          if (!r.ok) {
+            const d = j.detail || {};
+            if (typeof d === 'string') {
+              errMsg.value = d;
+            } else {
+              errMsg.value = d.message || '登录失败';
+              if (d.need_captcha) { needCaptcha.value = true; refreshCaptcha(); form.captcha = ''; }
+              if (d.banned && d.retry_after) startBan(d.retry_after);
+            }
+            return;
+          }
         }
         store.authed = true;
         emit('done');
       } catch (e) {
-        ElMessage.error(e.message);
+        errMsg.value = e.message || '登录失败';
       } finally {
         loading.value = false;
       }
     }
-    return { initialized, form, loading, submit, store };
+    onUnmounted(() => clearInterval(timer));
+    return { initialized, form, loading, needCaptcha, captchaSrc, errMsg, banLeft, submit, refreshCaptcha, store };
   },
   template: `
   <div class="auth-wrap">
@@ -128,10 +162,20 @@ const LoginView = {
           <el-input v-model="form.password2" type="password" size="large" show-password
                     placeholder="再次输入密码" @keyup.enter="submit" />
         </el-form-item>
-        <el-button type="primary" :loading="loading" @click="submit">
+        <div v-if="initialized && needCaptcha" class="captcha-row">
+          <img :src="captchaSrc" class="captcha-img" title="点击刷新验证码" alt="验证码" @click="refreshCaptcha" />
+          <el-input v-model="form.captcha" size="large" maxlength="6" placeholder="请输入验证码"
+                    @keyup.enter="submit" />
+        </div>
+        <div v-if="errMsg" class="auth-err">{{ errMsg }}</div>
+        <div v-if="banLeft > 0" class="auth-ban">
+          当前 IP 已封禁，请 {{ Math.ceil(banLeft / 60) }} 分钟后重试（{{ banLeft }} 秒）
+        </div>
+        <el-button type="primary" :loading="loading" :disabled="banLeft > 0" @click="submit">
           {{ initialized ? '进 入 系 统' : '保 存 并 进 入' }}
         </el-button>
       </el-form>
+      <div class="auth-hint">连续输错 3 次需输入验证码，连续 6 次将封禁当前 IP 30 分钟。</div>
       <div class="auth-hint">小米账号登录在进入系统后的「设备管理 / 系统设置」中完成，两个登录相互独立。</div>
     </div>
   </div>`,

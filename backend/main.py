@@ -70,14 +70,52 @@ def auth_setup(payload: dict = Body(...)):
     return _login_response(auth.create_session(), {"ok": True})
 
 
+def _client_ip(request: Request) -> str:
+    if os.environ.get("WB_TRUST_PROXY"):
+        xff = request.headers.get("x-forwarded-for")
+        if xff:
+            return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+@app.get("/api/auth/captcha")
+def auth_captcha(request: Request):
+    data, mime = auth.captcha_image(_client_ip(request))
+    return Response(data, media_type=mime, headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/auth/login")
 def auth_login(request: Request, payload: dict = Body(...)):
     if not auth.initialized():
         raise HTTPException(400, "系统尚未初始化")
+    ip = _client_ip(request)
+    st = auth.check_ip(ip)
+    if st["banned"]:
+        wait = max(1, (st["retry_after"] + 59) // 60)
+        media.op_log("登录被封禁", f"{ip} 剩余 {st['retry_after']}s", ip)
+        raise HTTPException(429, {"message": f"尝试次数过多，当前 IP 已被封禁，请约 {wait} 分钟后再试",
+                                  "banned": True, "retry_after": st["retry_after"]})
+    if st["need_captcha"] and not auth.verify_captcha(ip, str(payload.get("captcha") or "")):
+        r = auth.record_failure(ip)
+        media.op_log("登录失败", f"验证码错误（第 {r['fails']} 次）", ip)
+        if r["banned"]:
+            raise HTTPException(429, {"message": "尝试次数过多，当前 IP 已被封禁 30 分钟",
+                                      "banned": True, "retry_after": r["retry_after"]})
+        remain = max(0, auth.BAN_AFTER - r["fails"])
+        raise HTTPException(400, {"message": f"验证码错误，还可尝试 {remain} 次",
+                                  "need_captcha": True, "fails": r["fails"], "remaining": remain})
     if str(payload.get("password") or "") != CONF.get("web_password"):
-        media.op_log("登录失败", "密码错误", request.client.host if request.client else "")
-        raise HTTPException(401, "密码错误")
-    media.op_log("登录成功", "", request.client.host if request.client else "")
+        r = auth.record_failure(ip)
+        media.op_log("登录失败", f"密码错误（第 {r['fails']} 次）", ip)
+        if r["banned"]:
+            raise HTTPException(429, {"message": "尝试次数过多，当前 IP 已被封禁 30 分钟",
+                                      "banned": True, "retry_after": r["retry_after"]})
+        remain = max(0, auth.BAN_AFTER - r["fails"])
+        msg = "密码错误" + (f"，还可尝试 {remain} 次" if remain else "")
+        raise HTTPException(401, {"message": msg, "need_captcha": r["need_captcha"],
+                                  "fails": r["fails"], "remaining": remain})
+    auth.record_success(ip)
+    media.op_log("登录成功", "", ip)
     return _login_response(auth.create_session(), {"ok": True})
 
 

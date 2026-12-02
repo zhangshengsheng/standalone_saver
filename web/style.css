@@ -90,6 +90,11 @@ body::before {
 .auth-card .el-input__wrapper { background: rgba(255,255,255,.05); box-shadow: 0 0 0 1px var(--border) inset; }
 .auth-card .el-input__wrapper.is-focus { box-shadow: 0 0 0 1px var(--accent) inset; }
 .auth-card .el-button { width: 100%; height: 44px; font-weight: 600; letter-spacing: 2px; }
+.captcha-row { display: flex; gap: 10px; align-items: center; margin-bottom: 18px; }
+.captcha-img { width: 150px; height: 50px; border-radius: 10px; border: 1px solid var(--border); cursor: pointer; flex: 0 0 auto; object-fit: cover; }
+.captcha-row .el-input { flex: 1; }
+.auth-err { color: #ff9aab; font-size: 13px; margin: -6px 0 14px; line-height: 1.5; }
+.auth-ban { color: #ffcf8a; font-size: 13px; margin: -4px 0 14px; line-height: 1.6; }
 
 /* ================= 主框架 ================= */
 .shell { display: flex; min-height: 100vh; }
