@@ -433,6 +433,19 @@ body::before {
 .stat.clickable:hover { transform: translateY(-3px); border-color: var(--border-strong); }
 
 /* AI 界面 v2 */
+.ai-tabs { display: flex; gap: 6px; margin-bottom: 16px; padding: 5px; border-radius: 14px;
+  border: 1px solid var(--border); background: rgba(19,26,41,.55); width: fit-content; }
+.ai-tab { display: inline-flex; align-items: center; gap: 7px; padding: 8px 18px; border-radius: 10px;
+  font-size: 13.5px; font-weight: 600; color: var(--text-2); cursor: pointer;
+  transition: background .16s, color .16s; user-select: none; }
+.ai-tab:hover { color: var(--text-1); background: rgba(148,170,210,.1); }
+.ai-tab.active { color: #fff; background: linear-gradient(135deg, #3d6be0, #6a4fd0);
+  box-shadow: 0 6px 16px -8px rgba(90,120,255,.7); }
+.ai-tab-badge { min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px; display: inline-flex;
+  align-items: center; justify-content: center; font-size: 11px; font-weight: 700;
+  background: rgba(255,207,138,.18); color: #ffcf8a; border: 1px solid rgba(255,207,138,.4); }
+.ai-tab-badge.warn { background: rgba(110,231,194,.15); color: #6ee7c2; border-color: rgba(110,231,194,.4); }
+.ai-tab.active .ai-tab-badge { background: rgba(255,255,255,.18); color: #fff; border-color: rgba(255,255,255,.4); }
 .ai-hero { display: flex; gap: 24px; align-items: stretch; justify-content: space-between; margin-bottom: 14px;
   padding: 20px 24px; border: 1px solid var(--border); border-radius: 16px;
   background: linear-gradient(130deg, rgba(122,167,255,.09), rgba(110,231,194,.05) 45%, rgba(199,155,255,.08)), rgba(19,26,41,.55); }
