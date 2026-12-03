@@ -1482,6 +1482,16 @@ const AiView = {
       { k: 'settings', label: '设置', icon: 'Setting' },
     ];
     const tab = ref('overview');
+    const pvHover = ref(0);
+    const pvCache = reactive({});
+    async function personHover(p) {
+      pvHover.value = p.id;
+      if (!pvCache[p.id]) {
+        try { pvCache[p.id] = (await api('/api/ai/person-videos?person_id=' + p.id)).items || []; }
+        catch (e) { pvCache[p.id] = []; }
+      }
+    }
+    function personLeave() { pvHover.value = 0; }
     function goTab(k) {
       tab.value = k;
       if (parseHash().startsWith('/ai')) location.hash = '/ai/' + k;
@@ -1633,7 +1643,7 @@ const AiView = {
              catLabels, catColors, load, loadVideos, downloadModels, analyzeAll, analyzeOne,
              saveCfg, openPerson, renamePerson, ignorePerson, mergePerson, delSample,
              catCount, analyzedTotal, mergeSameNames, openVideoDetail, refreshVideoDlg, filterCat,
-             openPlayer, previewRel, fmtSize, fmtDuration, SearchIcon };
+             openPlayer, previewRel, fmtSize, fmtDuration, SearchIcon, pvHover, pvCache, personHover, personLeave };
   },
   template: `
   <div v-loading="loading" class="page">
@@ -1734,7 +1744,11 @@ const AiView = {
           </div>
           <div class="ai-faces">
             <div v-for="p in pending" :key="p.id" class="ai-face">
-              <div class="ava" @click="openPerson(p)">
+              <div class="ava" @click="openPerson(p)"
+                   @mouseenter="personHover(p)" @mouseleave="personLeave"
+                   :title="pvHover === p.id && pvCache[p.id] && pvCache[p.id].length ? '' : '悬停预览最近录像'">
+                <video v-if="pvHover === p.id && pvCache[p.id] && pvCache[p.id].length"
+                       :src="'/media/' + pvCache[p.id][0].rel" autoplay muted loop playsinline preload="none"></video>
                 <img v-if="p.first_sample" :src="'/api/ai/snapshot?sample_id=' + p.first_sample" />
                 <div v-else class="ph">无快照</div>
               </div>
@@ -1759,7 +1773,11 @@ const AiView = {
           </div>
           <div class="ai-faces" v-if="filteredPersons.length">
             <div v-for="p in filteredPersons" :key="p.id" class="ai-face">
-              <div class="ava" @click="openPerson(p)">
+              <div class="ava" @click="openPerson(p)"
+                   @mouseenter="personHover(p)" @mouseleave="personLeave"
+                   :title="pvHover === p.id && pvCache[p.id] && pvCache[p.id].length ? '' : '悬停预览最近录像'">
+                <video v-if="pvHover === p.id && pvCache[p.id] && pvCache[p.id].length"
+                       :src="'/media/' + pvCache[p.id][0].rel" autoplay muted loop playsinline preload="none"></video>
                 <img v-if="p.first_sample" :src="'/api/ai/snapshot?sample_id=' + p.first_sample" />
                 <div v-else class="ph">无快照</div>
               </div>
