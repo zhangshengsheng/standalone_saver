@@ -429,12 +429,49 @@ body::before {
 .ai-model-row { display: flex; justify-content: space-between; align-items: center; padding: 7px 0;
   font-size: 13px; color: var(--text-2); border-bottom: 1px dashed rgba(148,170,210,.12); }
 .ai-model-row:last-child { border-bottom: none; }
-@media (max-width: 900px) { .ai-grid2 .stat-grid, .stat-grid[style*="repeat(6"] { grid-template-columns: repeat(3, 1fr) !important; } }
 .stat.clickable { cursor: pointer; transition: transform .18s, border-color .18s; }
 .stat.clickable:hover { transform: translateY(-3px); border-color: var(--border-strong); }
-.ai-result .detail-btn { position: absolute; right: 8px; bottom: 8px; display: flex; align-items: center; gap: 4px;
-  padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600; color: #dfe7f5;
-  background: rgba(13,18,30,.78); border: 1px solid rgba(148,170,210,.3); cursor: pointer;
-  opacity: 0; transition: opacity .18s, background .18s; backdrop-filter: blur(6px); }
-.ai-result:hover .detail-btn { opacity: 1; }
-.ai-result .detail-btn:hover { background: rgba(122,167,255,.25); border-color: #7aa7ff; }
+
+/* AI 界面 v2 */
+.ai-hero { display: flex; gap: 24px; align-items: stretch; justify-content: space-between; margin-bottom: 14px;
+  padding: 20px 24px; border: 1px solid var(--border); border-radius: 16px;
+  background: linear-gradient(130deg, rgba(122,167,255,.09), rgba(110,231,194,.05) 45%, rgba(199,155,255,.08)), rgba(19,26,41,.55); }
+.ai-hero .hero-main { flex: 1; min-width: 0; }
+.ai-hero .hero-label { font-size: 12px; letter-spacing: 2px; color: var(--text-3); margin-bottom: 8px; }
+.ai-hero .hero-num { font-size: 36px; font-weight: 800; color: var(--text-1); line-height: 1; }
+.ai-hero .hero-num .of { font-size: 16px; font-weight: 600; color: var(--text-3); margin-left: 8px; }
+.ai-hero .hero-sub { font-size: 12px; color: var(--text-3); margin: 8px 0 12px; }
+.ai-hero .hero-bar { max-width: 420px; }
+.ai-hero .hero-bar .el-progress-bar__outer { background: rgba(148,170,210,.14); }
+.ai-hero .hero-queue { margin-top: 10px; font-size: 12.5px; color: #ffcf8a; }
+.ai-hero .hero-side { display: flex; flex-direction: column; gap: 10px; justify-content: center; flex-shrink: 0; }
+.ai-chip { display: inline-flex; align-items: center; gap: 7px; padding: 8px 15px; border-radius: 999px;
+  border: 1px solid var(--border); background: rgba(13,18,30,.72); font-size: 12.5px; color: var(--text-2);
+  cursor: default; transition: border-color .18s, background .18s; white-space: nowrap; }
+.ai-chip.ok { color: #6ee7c2; border-color: rgba(110,231,194,.35); }
+.ai-chip.warn { color: #ffcf8a; border-color: rgba(255,207,138,.4); cursor: pointer; }
+.ai-chip.warn:hover { border-color: #ffcf8a; background: rgba(255,207,138,.1); }
+.ai-chip.err { color: #ff9aab; border-color: rgba(255,154,171,.35); }
+.ai-chip.info { color: #7aa7ff; border-color: rgba(122,167,255,.3); }
+.ai-stats8 { grid-template-columns: repeat(8, 1fr); }
+@media (max-width: 1500px) { .ai-stats8 { grid-template-columns: repeat(4, 1fr); } }
+@media (max-width: 760px) { .ai-stats8 { grid-template-columns: repeat(2, 1fr); } }
+.ai-pending { border-color: rgba(255,207,138,.38);
+  background: linear-gradient(135deg, rgba(255,207,138,.06), transparent 55%), rgba(19,26,41,.55); }
+.ai-face .sub { margin-top: 3px; font-size: 11px; color: var(--text-3); }
+.ai-divider { height: 1px; background: var(--border); margin: 12px 0; }
+.thr-row { display: flex; align-items: center; gap: 12px; width: 100%; }
+.thr-row .thr-slider { flex: 1; }
+.thr-row .thr-val { font-size: 12.5px; color: #7aa7ff; font-weight: 700; min-width: 44px; text-align: right; }
+.thr-hint { font-size: 11.5px; color: var(--text-3); margin-left: 10px; }
+.ai-acts { position: absolute; right: 8px; bottom: 8px; display: flex; gap: 6px;
+  opacity: 0; transition: opacity .18s; }
+.ai-result:hover .ai-acts { opacity: 1; }
+.ai-act { display: inline-flex; align-items: center; gap: 4px; padding: 5px 11px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 600; color: #dfe7f5;
+  background: rgba(13,18,30,.82); border: 1px solid rgba(148,170,210,.3); cursor: pointer;
+  transition: background .15s, border-color .15s; backdrop-filter: blur(6px); }
+.ai-act:hover { background: rgba(122,167,255,.25); border-color: #7aa7ff; }
+.ai-act.warn:hover { background: rgba(255,207,138,.18); border-color: #ffcf8a; }
+.ai-page-row { display: flex; justify-content: center; padding-top: 16px; }
+@media (max-width: 1100px) { .ai-hero { flex-direction: column; gap: 14px; } }

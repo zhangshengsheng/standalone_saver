@@ -408,8 +408,12 @@ def ai_videos(category: str = "", page: int = 1, page_size: int = 30):
     out = []
     for x in items:
         a = aimap.get(x["rel"])
-        if category and category != "all" and (a or {}).get("category") != category:
-            continue
+        if category and category != "all":
+            if category == "none":
+                if a:
+                    continue
+            elif (a or {}).get("category") != category:
+                continue
         out.append({**x, "ai": a})
     page_items, meta_info = _paginate(out, page, page_size)
     return {**meta_info, "items": page_items,
@@ -761,6 +765,16 @@ def settings_set(payload: dict = Body(...)):
 
 
 # ---------------- 前端静态文件 ----------------
+
+@app.middleware("http")
+async def static_revalidate(request, call_next):
+    """前端 JS/CSS 每次都回源校验，避免版本更新后浏览器仍用旧缓存。"""
+    resp = await call_next(request)
+    p = request.url.path
+    if p.startswith("/static/") and (p.endswith(".js") or p.endswith(".css")):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
 
 app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
