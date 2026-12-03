@@ -530,6 +530,68 @@ def redownload_video(rel):
         return False
 
 
+def _decode_ok(path):
+    """完整解码校验：能发现头部正常但数据流损坏的文件。"""
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        return True
+    try:
+        r = subprocess.run([ff, "-v", "error", "-i", path, "-f", "null", "-"],
+                           capture_output=True, text=True, errors="replace", timeout=90)
+        return r.returncode == 0
+    except Exception:
+        return True
+
+
+def scan_and_fix_corrupt():
+    """全量扫描录像：解码损坏的先自动重新下载（最多 2 次），仍损坏则移入回收站。"""
+    if not is_logged_in() or not CONF.get("did"):
+        raise MiCloudError("需要先登录小米账号")
+    m = media.meta_load()
+    root = CONF["save_dir"]
+    rels = [rel for rel in m
+            if os.path.isfile(os.path.join(root, rel.replace("/", os.sep)))]
+    media.notify("info", "损坏录像扫描", f"开始全量解码校验，共 {len(rels)} 条录像…")
+    corrupt = [rel for rel in rels
+               if not _decode_ok(os.path.join(root, rel.replace("/", os.sep)))]
+    if not corrupt:
+        media.notify("success", "损坏录像扫描", f"校验完成，{len(rels)} 条录像全部完好")
+        return {"corrupt": [], "fixed": [], "recycled": []}
+    media.notify("warning", "损坏录像扫描",
+                 f"校验完成，发现 {len(corrupt)} 条损坏录像，开始自动修复…")
+    fixed, recycled = [], []
+    for rel in corrupt:
+        p = os.path.join(root, rel.replace("/", os.sep))
+        tries = int((m.get(rel) or {}).get("auto_redl") or 0)
+        ok = _decode_ok(p)
+        for _ in range(2):
+            if ok or tries >= 2:
+                break
+            if not redownload_video(rel):
+                break  # 无法重下（无 file_id / 未登录 / 文件被占用）
+            tries += 1
+            ok = _decode_ok(p)
+        if ok:
+            fixed.append(rel)
+            try:
+                from . import ai as aimod
+                aimod.enqueue(rel)
+            except Exception:
+                pass
+        else:
+            try:
+                media.move_to_recycle(rel)
+                recycled.append(rel)
+                media.notify("warning", "损坏录像已移入回收站",
+                             f"{rel} 云端源损坏且重新下载无效，可从回收站恢复")
+            except Exception as e:
+                media.notify("warning", "损坏录像处理失败", f"{rel}: {str(e)[:120]}")
+    media.notify("info", "损坏录像扫描",
+                 f"处理完成：损坏 {len(corrupt)} 条，重下修复 {len(fixed)} 条，"
+                 f"移入回收站 {len(recycled)} 条")
+    return {"corrupt": corrupt, "fixed": fixed, "recycled": recycled}
+
+
 def meta_enrich(days=30):
     if not is_logged_in():
         raise MiCloudError("需要先登录小米账号")

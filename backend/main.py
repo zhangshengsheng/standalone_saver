@@ -255,6 +255,15 @@ def videos_delete(payload: dict = Body(...)):
     return {"ok": ok, "failed": failed}
 
 
+@app.post("/api/videos/scan-corrupt", dependencies=[Depends(authed)])
+def videos_scan_corrupt():
+    """全量扫描损坏录像：先尝试重新下载，仍损坏则移入回收站（后台任务）。"""
+    if not cloudsvc.is_logged_in():
+        raise HTTPException(400, "需要先登录小米账号（损坏录像会尝试重新下载）")
+    cloudsvc.run_task("损坏录像扫描修复", cloudsvc.scan_and_fix_corrupt)
+    return {"ok": True, "message": "扫描任务已开始，进度见消息通知"}
+
+
 @app.post("/api/videos/share", dependencies=[Depends(authed)])
 def videos_share(payload: dict = Body(...)):
     rel = payload.get("rel") or ""

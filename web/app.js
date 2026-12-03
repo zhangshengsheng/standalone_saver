@@ -1331,8 +1331,22 @@ const SettingsView = {
         pw.old = pw.new = '';
       } catch (e) { ElMessage.error(e.message); }
     }
+    const scanning = ref(false);
+    async function scanCorrupt() {
+      try {
+        await ElMessageBox.confirm(
+          '将全量解码校验所有录像：损坏的会自动从小米云重新下载（最多 2 次），重下仍损坏的移入回收站（可恢复）。继续吗？',
+          '扫描修复损坏录像', { type: 'warning' });
+      } catch (e) { return; }
+      scanning.value = true;
+      try {
+        const r = await api('/api/videos/scan-corrupt', { method: 'POST' });
+        ElMessage.success(r.message || '扫描任务已开始');
+      } catch (e) { ElMessage.error(e.message); }
+      finally { scanning.value = false; }
+    }
     onMounted(load);
-    return { cfg, info, mi, saving, pw, save, changePw, store };
+    return { cfg, info, mi, saving, pw, save, changePw, store, scanning, scanCorrupt };
   },
   template: `
   <div>
@@ -1381,6 +1395,14 @@ const SettingsView = {
             <el-form-item label="新密码（至少 4 位）"><el-input v-model="pw.new" type="password" show-password /></el-form-item>
             <el-button @click="changePw">修改访问密码</el-button>
           </el-form>
+        </div>
+
+        <div class="panel panel-pad">
+          <div class="panel-title"><span class="bar"></span>数据维护</div>
+          <div style="display:flex;align-items:center;gap:12px">
+            <el-button :loading="scanning" @click="scanCorrupt">扫描修复损坏录像</el-button>
+            <span style="color:#6b7994;font-size:12px">解码校验全部录像，损坏的自动重新下载，无效的移入回收站</span>
+          </div>
         </div>
 
         <div class="panel panel-pad">
