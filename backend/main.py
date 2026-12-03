@@ -476,6 +476,11 @@ def ai_person_merge(payload: dict = Body(...)):
     return {"ok": True}
 
 
+@app.get("/api/ai/video-detail", dependencies=[Depends(authed)])
+def ai_video_detail(rel: str):
+    return aimod.video_persons_detail(rel)
+
+
 @app.post("/api/ai/persons/merge-duplicates", dependencies=[Depends(authed)])
 def ai_merge_duplicates():
     r = aimod.merge_same_names()

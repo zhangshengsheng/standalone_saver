@@ -596,6 +596,28 @@ def merge_same_names():
     return {"merged": merged, "skipped": skipped}
 
 
+def video_persons_detail(rel):
+    """某条录像识别到的人员及其面孔样本（供 AI 详情编辑）。"""
+    conn = db()
+    rows = conn.execute(
+        """SELECT DISTINCT p.id, p.name, p.status, p.note,
+             (SELECT s.id FROM face_samples s WHERE s.person_id=p.id ORDER BY s.id LIMIT 1) first_sample
+           FROM video_person vp JOIN persons p ON p.id = vp.person_id
+           WHERE vp.video_rel=? AND p.merged_into IS NULL""", (rel,)).fetchall()
+    out = []
+    for p in rows:
+        samples = [dict(r) for r in conn.execute(
+            "SELECT id, video_rel, ts, snapshot, quality FROM face_samples "
+            "WHERE person_id=? AND video_rel=? ORDER BY id", (p["id"], rel)).fetchall()]
+        if not samples:  # 该视频无专属样本时回退到该人员最近样本
+            samples = [dict(r) for r in conn.execute(
+                "SELECT id, video_rel, ts, snapshot, quality FROM face_samples "
+                "WHERE person_id=? ORDER BY id DESC LIMIT 3", (p["id"],)).fetchall()]
+        out.append({**dict(p), "samples": samples})
+    conn.close()
+    return {"items": out}
+
+
 def delete_sample(sample_id):
     conn = db()
     r = conn.execute("SELECT snapshot FROM face_samples WHERE id=?", (sample_id,)).fetchone()

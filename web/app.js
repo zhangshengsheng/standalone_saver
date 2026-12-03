@@ -1468,6 +1468,8 @@ const AiView = {
     const cfg = reactive({ ai_match_threshold: 0.363, ai_recycle_empty: false, ai_auto_analyze: false });
     const analyzing = ref(false);
     const detailDlg = reactive({ open: false, person: null, samples: [] });
+    const videoDlg = reactive({ open: false, rel: '', item: null, persons: [] });
+    const resultsCard = ref(null);
     const catLabels = { EMPTY: '无人', KNOWN: '已知人员', UNKNOWN: '未知人员', MULTIPLE: '多人',
                         UNCERTAIN: '无法确定', ERROR: '分析失败', QUEUED: '排队中' };
     const catColors = { EMPTY: '#6b7994', KNOWN: '#6ee7c2', UNKNOWN: '#ffcf8a', MULTIPLE: '#7aa7ff',
@@ -1531,12 +1533,14 @@ const AiView = {
         else ElMessage.success('已更新');
         detailDlg.open = false;
         load();
+        if (videoDlg.open) await refreshVideoDlg();
       } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败'); }
     }
     async function ignorePerson(p) {
       await api('/api/ai/persons/update', { method: 'POST', body: { id: p.id, status: 'ignored' } });
       ElMessage.success('已忽略');
       load();
+      if (videoDlg.open) await refreshVideoDlg();
     }
     async function mergePerson(p) {
       try {
@@ -1549,6 +1553,7 @@ const AiView = {
         ElMessage.success('已合并');
         detailDlg.open = false;
         load();
+        if (videoDlg.open) await refreshVideoDlg();
       } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败'); }
     }
     async function mergeSameNames() {
@@ -1564,15 +1569,31 @@ const AiView = {
       await api('/api/ai/samples/delete', { method: 'POST', body: { id: s.id } });
       ElMessage.success('样本已删除');
       if (detailDlg.person) detailDlg.samples = (await api('/api/ai/samples?person_id=' + detailDlg.person.id)).items;
+      if (videoDlg.open && videoDlg.rel) await refreshVideoDlg();
+    }
+    async function openVideoDetail(v) {
+      videoDlg.item = v;
+      videoDlg.rel = v.rel;
+      videoDlg.open = true;
+      await refreshVideoDlg();
+    }
+    async function refreshVideoDlg() {
+      videoDlg.persons = (await api('/api/ai/video-detail?rel=' + encodeURIComponent(videoDlg.rel))).items;
+    }
+    function filterCat(c) {
+      videoCat.value = c;
+      loadVideos();
+      nextTick(() => { if (resultsCard.value) resultsCard.value.$el?.scrollIntoView({ behavior: 'smooth', block: 'start' }); });
     }
     onMounted(load);
     function catCount(c) { return ((st.value || {}).stats || {}).videos?.[c] || 0; }
     const analyzedTotal = computed(() =>
       Object.values(((st.value || {}).stats || {}).videos || {}).reduce((a, b) => a + b, 0));
-    return { st, loading, persons, pending, videos, videoCat, cfg, analyzing, detailDlg,
-             catLabels, catColors, load, loadVideos, downloadModels, analyzeAll, analyzeOne,
+    return { st, loading, persons, pending, videos, videoCat, cfg, analyzing, detailDlg, videoDlg,
+             resultsCard, catLabels, catColors, load, loadVideos, downloadModels, analyzeAll, analyzeOne,
              saveCfg, openPerson, renamePerson, ignorePerson, mergePerson, delSample,
-             catCount, analyzedTotal, mergeSameNames, fmtSize, fmtDuration };
+             catCount, analyzedTotal, mergeSameNames, openVideoDetail, refreshVideoDlg, filterCat,
+             openPlayer, fmtSize, fmtDuration };
   },
   template: `
   <div v-loading="loading" class="page">
@@ -1590,17 +1611,17 @@ const AiView = {
 
     <template v-if="st">
       <div class="stat-grid" style="grid-template-columns:repeat(6,1fr)">
-        <div class="stat"><div class="top"><span>已分析</span><span class="ico"><el-icon><DataLine /></el-icon></span></div>
+        <div class="stat clickable" title="查看全部识别结果" @click="filterCat('all')"><div class="top"><span>已分析</span><span class="ico"><el-icon><DataLine /></el-icon></span></div>
           <div class="num grad">{{ analyzedTotal }}</div><div class="sub">条录像完成识别</div></div>
-        <div class="stat"><div class="top"><span>已知人员</span><span class="ico" style="background:rgba(110,231,194,.14);color:#6ee7c2"><el-icon><User /></el-icon></span></div>
+        <div class="stat clickable" title="查看命中人员库的录像" @click="filterCat('KNOWN')"><div class="top"><span>已知人员</span><span class="ico" style="background:rgba(110,231,194,.14);color:#6ee7c2"><el-icon><User /></el-icon></span></div>
           <div class="num" style="color:#6ee7c2">{{ catCount('KNOWN') }}</div><div class="sub">命中人员库</div></div>
-        <div class="stat"><div class="top"><span>未知人员</span><span class="ico" style="background:rgba(255,207,138,.14);color:#ffcf8a"><el-icon><QuestionFilled /></el-icon></span></div>
+        <div class="stat clickable" title="查看含未知人员的录像" @click="filterCat('UNKNOWN')"><div class="top"><span>未知人员</span><span class="ico" style="background:rgba(255,207,138,.14);color:#ffcf8a"><el-icon><QuestionFilled /></el-icon></span></div>
           <div class="num" style="color:#ffcf8a">{{ catCount('UNKNOWN') }}</div><div class="sub">待人工确认</div></div>
-        <div class="stat"><div class="top"><span>多人画面</span><span class="ico" style="background:rgba(122,167,255,.14);color:#7aa7ff"><el-icon><UserFilled /></el-icon></span></div>
+        <div class="stat clickable" title="查看多人画面的录像" @click="filterCat('MULTIPLE')"><div class="top"><span>多人画面</span><span class="ico" style="background:rgba(122,167,255,.14);color:#7aa7ff"><el-icon><UserFilled /></el-icon></span></div>
           <div class="num" style="color:#7aa7ff">{{ catCount('MULTIPLE') }}</div><div class="sub">多人同时出现</div></div>
-        <div class="stat"><div class="top"><span>无人画面</span><span class="ico" style="background:rgba(107,121,148,.16);color:#8b98ad"><el-icon><VideoPause /></el-icon></span></div>
+        <div class="stat clickable" title="查看无人画面的录像" @click="filterCat('EMPTY')"><div class="top"><span>无人画面</span><span class="ico" style="background:rgba(107,121,148,.16);color:#8b98ad"><el-icon><VideoPause /></el-icon></span></div>
           <div class="num" style="color:#8b98ad">{{ catCount('EMPTY') }}</div><div class="sub">空镜头</div></div>
-        <div class="stat"><div class="top"><span>分析失败</span><span class="ico" style="background:rgba(255,154,171,.14);color:#ff9aab"><el-icon><WarningFilled /></el-icon></span></div>
+        <div class="stat clickable" title="查看分析失败的录像" @click="filterCat('ERROR')"><div class="top"><span>分析失败</span><span class="ico" style="background:rgba(255,154,171,.14);color:#ff9aab"><el-icon><WarningFilled /></el-icon></span></div>
           <div class="num" style="color:#ff9aab">{{ catCount('ERROR') }}</div><div class="sub">可重新分析</div></div>
       </div>
 
@@ -1678,7 +1699,7 @@ const AiView = {
         </div>
       </div>
 
-      <div class="card">
+      <div class="card" ref="resultsCard">
         <div class="card-title" style="display:flex;justify-content:space-between;align-items:center">
           <span>识别结果</span>
           <el-select v-model="videoCat" size="small" style="width:140px" @change="loadVideos">
@@ -1687,12 +1708,15 @@ const AiView = {
           </el-select>
         </div>
         <div class="ai-results" v-if="videos.length">
-          <div v-for="v in videos" :key="v.rel" class="ai-result" @click="store.player.rel = v.rel; store.player.open = true">
+          <div v-for="v in videos" :key="v.rel" class="ai-result" @click="openPlayer(v.rel)">
             <div class="im">
               <img loading="lazy" :src="v.thumb_url" alt="" />
               <div class="tag">
                 <span class="ai-badge" v-if="v.ai" :style="{ color: catColors[v.ai.category], borderColor: catColors[v.ai.category] + '55' }">{{ catLabels[v.ai.category] || v.ai.category }}</span>
                 <span class="ai-badge" v-else style="color:#8b98ad">未分析</span>
+              </div>
+              <div class="detail-btn" @click.stop="openVideoDetail(v)" title="查看识别到的人员并编辑面孔">
+                <el-icon><Edit /></el-icon> 人员 / 面孔
               </div>
             </div>
             <div class="meta">
@@ -1703,6 +1727,50 @@ const AiView = {
         </div>
         <el-empty v-else description="该分类暂无录像" :image-size="72" />
       </div>
+
+      <el-dialog v-model="videoDlg.open" width="720px"
+                 :title="videoDlg.item ? ('AI 详情 · ' + (videoDlg.item.event_time || videoDlg.item.name)) : 'AI 详情'">
+        <div v-if="videoDlg.item && videoDlg.item.ai && videoDlg.item.ai.error"
+             class="ai-badge" style="color:#ff9aab;margin-bottom:10px;display:inline-block">
+          分析失败：{{ videoDlg.item.ai.error }}
+        </div>
+        <div style="margin-bottom:12px;color:var(--text-2);font-size:13px">
+          本视频识别到 {{ videoDlg.persons.length }} 名人员，可确认命名、忽略、合并或删除错误面孔样本：
+        </div>
+        <div v-for="p in videoDlg.persons" :key="p.id"
+             style="border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:12px">
+          <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
+            <div class="ai-face" style="width:auto">
+              <div class="ava" style="width:48px;height:48px;border-radius:10px;cursor:default">
+                <img v-if="p.first_sample" :src="'/api/ai/snapshot?sample_id=' + p.first_sample" />
+                <div v-else class="ph" style="line-height:48px;font-size:11px">无</div>
+              </div>
+            </div>
+            <div style="flex:1">
+              <div style="color:var(--text-1);font-size:14px">{{ p.name }}
+                <span v-if="p.status === 'pending'" class="ai-badge" style="color:#ffcf8a;margin-left:6px">待确认</span>
+                <span v-else-if="p.status === 'known'" class="ai-badge" style="color:#6ee7c2;margin-left:6px">已知</span>
+                <span v-else-if="p.status === 'ignored'" class="ai-badge" style="color:#8b98ad;margin-left:6px">已忽略</span>
+              </div>
+              <div style="font-size:12px;color:var(--text-3)">{{ p.note || '无备注' }}</div>
+            </div>
+            <div style="display:flex;gap:6px">
+              <el-button size="small" type="primary" @click="renamePerson(p)">确认命名</el-button>
+              <el-button size="small" @click="mergePerson(p)">合并</el-button>
+              <el-button size="small" type="warning" plain @click="ignorePerson(p)">忽略</el-button>
+            </div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px">
+            <div v-for="s in p.samples" :key="s.id" style="width:88px;text-align:center">
+              <img :src="'/api/ai/snapshot?sample_id=' + s.id"
+                   style="width:88px;height:88px;object-fit:cover;border-radius:8px;background:#131a29" />
+              <div style="font-size:11px;color:#8b98ad;margin-top:2px">质量 {{ s.quality }}</div>
+              <el-button size="small" type="danger" text @click="delSample(s)">删除</el-button>
+            </div>
+          </div>
+        </div>
+        <el-empty v-if="!videoDlg.persons.length" description="该视频未识别到可编辑的人员" :image-size="72" />
+      </el-dialog>
 
       <el-dialog v-model="detailDlg.open" :title="detailDlg.person ? detailDlg.person.name : '人员详情'" width="620px">
         <template v-if="detailDlg.person">
