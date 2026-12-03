@@ -6,10 +6,12 @@ notifications.json
 storage_log.json
 shares.json
 op_log.json
+verify_diag.json
 
 # ===== 录像与运行产物 =====
 lock_videos/
 lock_videos_web/
+dist/
 __pycache__/
 *.pyc
 *.pyo
