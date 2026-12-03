@@ -465,6 +465,71 @@ def download_one(event):
     return final
 
 
+def redownload_video(rel):
+    """源文件损坏（转码降级）时按 file_id 强制从小米云重新下载并覆盖。
+
+    最多自动重试 2 次（记录在 meta.auto_redl），防止云端源本身损坏导致死循环。
+    """
+    rel = rel.replace("\\", "/")
+    m = media.meta_load().get(rel) or {}
+    file_id = m.get("file_id")
+    if not file_id:
+        return False  # 非云端下载的录像，无从重下
+    if not is_logged_in() or not CONF.get("did"):
+        media.notify("warning", "自动重新下载失败",
+                     f"{rel} 未登录小米账号或未设置设备，请稍后手动重新同步")
+        return False
+    tries = int(m.get("auto_redl") or 0)
+    if tries >= 2:
+        return False  # 重试过仍损坏，云端源可能本身有问题，不再循环
+    ts = m.get("event_ts") or 0
+    if ts and ts > 10 ** 12:
+        ts //= 1000
+    if not ts:
+        t = media.parse_name_ts(os.path.basename(rel))
+        ts = int(t) if t else 0
+    if not ts:
+        return False
+    out = os.path.join(CONF["save_dir"], rel.replace("/", os.sep))
+    bak = out + ".corrupt.bak"
+    media.notify("info", "自动重新下载", f"{rel} 源文件损坏，正在从小米云重新下载…")
+    try:
+        os.replace(out, bak)  # 挪走坏文件，避免下载被判"已存在"跳过
+    except OSError:
+        return False  # 文件被占用（正在播放），下次播放时再试，不计次数
+    try:
+        final = download_one({"fileId": file_id, "createTime": int(ts * 1000),
+                              "eventType": m.get("event_type") or ""})
+        if final and final != "exists" and os.path.isfile(final):
+            media.drop_transcode_cache(rel)
+            media.meta_set(rel, size=os.path.getsize(final),
+                           duration=media.probe_duration(final), saved_at=int(time.time()))
+            media.notify("success", "损坏录像已修复", f"{rel} 已重新下载替换，稍后自动重新识别")
+        else:
+            media.notify("warning", "自动重新下载失败", f"{rel} 未获取到新文件，请手动重新同步")
+        media.meta_set(rel, auto_redl=tries + 1)
+        try:
+            if bak and os.path.exists(bak):
+                os.remove(bak)
+        except OSError:
+            pass
+        try:
+            from . import ai as aimod
+            aimod.enqueue(rel)  # 新文件重新做 AI 识别
+        except Exception:
+            pass
+        return True
+    except Exception as e:
+        try:
+            if bak and os.path.exists(bak) and not os.path.exists(out):
+                os.replace(bak, out)  # 失败还原坏文件，保住降级可播片段
+        except OSError:
+            pass
+        media.meta_set(rel, auto_redl=tries + 1)
+        media.notify("warning", "自动重新下载失败", f"{rel}: {str(e)[:140]}")
+        return False
+
+
 def meta_enrich(days=30):
     if not is_logged_in():
         raise MiCloudError("需要先登录小米账号")

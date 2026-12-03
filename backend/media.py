@@ -191,10 +191,21 @@ def ensure_web_playable(rel):
         if degraded:
             try:
                 notify("warning", "录像转码降级",
-                       f"{rel} 源文件数据部分损坏，已转出可播放片段（建议重新下载）")
+                       f"{rel} 源文件数据部分损坏，已转出可播放片段，正在自动重新下载…")
             except Exception:
                 pass
+            threading.Thread(target=_auto_redownload, args=(rel,), daemon=True).start()
     return cache, True
+
+
+def _auto_redownload(rel):
+    """后台自动重新下载损坏的云端录像，成功后重新 AI 识别。"""
+    try:
+        time.sleep(2)  # 先让本次播放请求拿到响应
+        from . import cloud as cloudsvc
+        cloudsvc.redownload_video(rel)
+    except Exception:
+        pass
 
 
 def _safe_remove(path):
