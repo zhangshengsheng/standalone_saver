@@ -268,9 +268,9 @@ def _match_person(conn, feat):
 
 
 def _match_pending_relaxed(conn, feat, thr):
-    """低于正式阈值时，按放宽阈值（max(0.30, thr*0.85)）尝试归并到已有待确认人员，
+    """低于正式阈值时，按放宽阈值（max(0.32, thr*0.92)）尝试归并到已有待确认人员，
     避免同一人因光照/角度差异被重复建人。返回 (person_id, sim) 或 (None, sim)。"""
-    loose = max(0.30, thr * 0.85)
+    loose = max(0.32, thr * 0.92)
     best, best_sim = None, -1.0
     for pid, emb, status in _known_embeddings(conn, include_pending=True):
         if status != "pending":
@@ -402,6 +402,8 @@ def analyze_video(rel):
         _add_sample(conn, pid, rel, ts, img, box, q, feat, now)
         matched[pid] = [ts, ts, sim if sim > 0 else 0.0]
 
+    # 重分析时以本次结果为准：先清掉旧关联，避免错误匹配永久残留
+    conn.execute("DELETE FROM video_person WHERE video_rel=?", (rel,))
     for pid, (fs, ls, cf) in matched.items():
         conn.execute(
             """INSERT INTO video_person(video_rel,person_id,confidence,match_type,
@@ -517,10 +519,20 @@ def update_person(pid, name=None, status=None, note=None):
         row = conn.execute(
             "SELECT id FROM persons WHERE name=? AND id!=? AND merged_into IS NULL",
             (name, pid)).fetchone()
-        conn.close()
         if row:
-            merge_person(pid, row["id"])
-            return {"ok": True, "merged_into": row["id"], "name": name}
+            # 重名不等于同一人：先校验人脸相似度，差异过大只改名不合并
+            ea, eb = _person_mean_emb(conn, pid), _person_mean_emb(conn, row["id"])
+            thr = max(0.32, float(_conf("ai_match_threshold", _MATCH_THR_DEFAULT)) * 0.85)
+            sim = -1.0
+            if ea is not None and eb is not None:
+                denom = float(np.linalg.norm(ea) * np.linalg.norm(eb))
+                sim = float(np.dot(ea, eb) / denom) if denom else -1.0
+            conn.close()
+            if ea is None or eb is None or sim >= thr:
+                merge_person(pid, row["id"])
+                return {"ok": True, "merged_into": row["id"], "name": name}
+        else:
+            conn.close()
     conn = db()
     fields, args = [], []
     for k, v in (("name", name), ("status", status), ("note", note)):
@@ -568,7 +580,7 @@ def merge_same_names():
 
     返回 {"merged": [{src,dst,name}], "skipped": [...]}。
     """
-    thr = max(0.30, float(_conf("ai_match_threshold", _MATCH_THR_DEFAULT)) * 0.85)
+    thr = max(0.32, float(_conf("ai_match_threshold", _MATCH_THR_DEFAULT)) * 0.92)
     conn = db()
     groups = conn.execute(
         """SELECT name, COUNT(*) n, MIN(id) keep FROM persons
@@ -636,8 +648,18 @@ def video_persons_detail(rel):
 
 def delete_sample(sample_id):
     conn = db()
-    r = conn.execute("SELECT snapshot FROM face_samples WHERE id=?", (sample_id,)).fetchone()
+    r = conn.execute("SELECT snapshot, person_id FROM face_samples WHERE id=?", (sample_id,)).fetchone()
     conn.execute("DELETE FROM face_samples WHERE id=?", (sample_id,))
+    pid = r["person_id"] if r else None
+    if pid:
+        left = conn.execute(
+            "SELECT COUNT(*) c FROM face_samples WHERE person_id=?", (pid,)).fetchone()["c"]
+        if left == 0:
+            # 样本删光：关联已失去证据支撑，一并清理；待确认人员直接删除
+            conn.execute("DELETE FROM video_person WHERE person_id=?", (pid,))
+            st = conn.execute("SELECT status FROM persons WHERE id=?", (pid,)).fetchone()
+            if st and st["status"] == "pending":
+                conn.execute("DELETE FROM persons WHERE id=?", (pid,))
     conn.commit()
     conn.close()
     if r and r["snapshot"] and os.path.isfile(r["snapshot"]):

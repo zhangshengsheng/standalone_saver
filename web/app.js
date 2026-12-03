@@ -1564,6 +1564,7 @@ const AiView = {
         const { value } = await ElMessageBox.prompt('人员名称（与已有人员同名会自动合并）', '确认人员', { inputValue: p.name });
         const r = await api('/api/ai/persons/update', { method: 'POST', body: { id: p.id, name: value, status: p.status === 'pending' ? 'known' : p.status } });
         if (r.merged_into) ElMessage.success(`已自动合并到同名人员「${r.name}」`);
+        else if (r.merge_skipped) ElMessage.warning(`已命名为「${r.name}」，但人脸特征与已有同名人员差异过大，未自动合并`);
         else ElMessage.success('已更新');
         detailDlg.open = false;
         load();
