@@ -1525,9 +1525,10 @@ const AiView = {
     }
     async function renamePerson(p) {
       try {
-        const { value } = await ElMessageBox.prompt('人员名称', '重命名', { inputValue: p.name });
-        await api('/api/ai/persons/update', { method: 'POST', body: { id: p.id, name: value, status: p.status === 'pending' ? 'known' : p.status } });
-        ElMessage.success('已更新');
+        const { value } = await ElMessageBox.prompt('人员名称（与已有人员同名会自动合并）', '确认人员', { inputValue: p.name });
+        const r = await api('/api/ai/persons/update', { method: 'POST', body: { id: p.id, name: value, status: p.status === 'pending' ? 'known' : p.status } });
+        if (r.merged_into) ElMessage.success(`已自动合并到同名人员「${r.name}」`);
+        else ElMessage.success('已更新');
         detailDlg.open = false;
         load();
       } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败'); }
@@ -1550,6 +1551,15 @@ const AiView = {
         load();
       } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败'); }
     }
+    async function mergeSameNames() {
+      try {
+        await ElMessageBox.confirm('将把名称相同的已确认人员自动合并（人脸特征差异过大的会跳过）。继续吗？', '合并同名人员', { type: 'warning' });
+        const r = await api('/api/ai/persons/merge-duplicates', { method: 'POST' });
+        if (r.merged.length) ElMessage.success(`已合并 ${r.merged.length} 人` + (r.skipped.length ? `，跳过 ${r.skipped.length} 人（特征差异大）` : ''));
+        else ElMessage.info('没有可合并的同名人员');
+        load();
+      } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败'); }
+    }
     async function delSample(s) {
       await api('/api/ai/samples/delete', { method: 'POST', body: { id: s.id } });
       ElMessage.success('样本已删除');
@@ -1562,7 +1572,7 @@ const AiView = {
     return { st, loading, persons, pending, videos, videoCat, cfg, analyzing, detailDlg,
              catLabels, catColors, load, loadVideos, downloadModels, analyzeAll, analyzeOne,
              saveCfg, openPerson, renamePerson, ignorePerson, mergePerson, delSample,
-             catCount, analyzedTotal, fmtSize, fmtDuration };
+             catCount, analyzedTotal, mergeSameNames, fmtSize, fmtDuration };
   },
   template: `
   <div v-loading="loading" class="page">
@@ -1616,7 +1626,10 @@ const AiView = {
         </div>
 
         <div class="card" v-if="persons.length || !pending.length">
-          <div class="card-title">人员库 <span style="color:#8b98ad;font-size:14px">({{ persons.length }})</span></div>
+          <div class="card-title" style="display:flex;justify-content:space-between;align-items:center">
+            <span>人员库 <span style="color:#8b98ad;font-size:14px">({{ persons.length }})</span></span>
+            <el-button v-if="persons.length > 1" size="small" plain @click="mergeSameNames">合并同名</el-button>
+          </div>
           <div class="ai-faces" v-if="persons.length">
             <div v-for="p in persons" :key="p.id" class="ai-face">
               <div class="ava" @click="openPerson(p)">

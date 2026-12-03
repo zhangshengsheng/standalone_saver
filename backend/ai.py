@@ -264,6 +264,23 @@ def _match_person(conn, feat):
     return best_id, best_sim, False
 
 
+def _match_pending_relaxed(conn, feat, thr):
+    """低于正式阈值时，按放宽阈值（max(0.30, thr*0.85)）尝试归并到已有待确认人员，
+    避免同一人因光照/角度差异被重复建人。返回 (person_id, sim) 或 (None, sim)。"""
+    loose = max(0.30, thr * 0.85)
+    best, best_sim = None, -1.0
+    for pid, emb, status in _known_embeddings(conn, include_pending=True):
+        if status != "pending":
+            continue
+        denom = np.linalg.norm(feat) * np.linalg.norm(emb)
+        sim = float(np.dot(feat, emb) / denom) if denom else -1.0
+        if sim > best_sim:
+            best, best_sim = pid, sim
+    if best is not None and best_sim >= loose:
+        return best, best_sim
+    return None, best_sim
+
+
 def _save_face_snapshot(img, box):
     x, y, w, h = [int(v) for v in box[:4]]
     hgt, wid = img.shape[:2]
@@ -356,7 +373,7 @@ def analyze_video(rel):
         conn.close()
         return cat
 
-    # 未知人脸 → 复用已有 pending 或新建 pending 人员
+    # 未知人脸 → 优先归并已有人员，其次放宽阈值归并待确认人员，最后才新建
     for feat, ts, q, box, img in unknown_feats:
         pid, sim, is_match = _match_person(conn, feat)
         if is_match and pid in matched:
@@ -364,8 +381,17 @@ def analyze_video(rel):
             rec[0], rec[1] = min(rec[0], ts), max(rec[1], ts)
             rec[2] = max(rec[2], sim)
             continue
-        if is_match:  # 匹配到 pending 人员 → 追加样本
+        if is_match:  # 匹配到已有人员（含待确认）→ 追加样本
             _add_sample(conn, pid, rel, ts, img, box, q, feat, now)
+            if _person_status(conn, pid) == "pending":
+                matched.setdefault(pid, [ts, ts, sim if sim > 0 else 0.0])
+            continue
+        rel_pid, rel_sim = _match_pending_relaxed(conn, feat, thr)
+        if rel_pid:  # 同一人不同角度 → 归并到已有待确认人员
+            _add_sample(conn, rel_pid, rel, ts, img, box, q, feat, now)
+            rec = matched.setdefault(rel_pid, [ts, ts, rel_sim])
+            rec[0], rec[1] = min(rec[0], ts), max(rec[1], ts)
+            rec[2] = max(rec[2], rel_sim)
             continue
         pid = conn.execute(
             "INSERT INTO persons(name,status,created_at,updated_at) VALUES(?,?,?,?)",
@@ -477,13 +503,27 @@ def sample_snapshot_path(sample_id):
     return r["snapshot"] if r else None
 
 
-def update_person(pid, **kv):
+def update_person(pid, name=None, status=None, note=None):
+    """更新人员。改名与已有人员重名时自动合并到该人员（家庭场景同名视为同一人）。
+
+    返回 {"ok": True} 或 {"ok": True, "merged_into": id, "name": name}。
+    """
+    if name:
+        name = str(name).strip()
+        conn = db()
+        row = conn.execute(
+            "SELECT id FROM persons WHERE name=? AND id!=? AND merged_into IS NULL",
+            (name, pid)).fetchone()
+        conn.close()
+        if row:
+            merge_person(pid, row["id"])
+            return {"ok": True, "merged_into": row["id"], "name": name}
     conn = db()
     fields, args = [], []
-    for k in ("name", "status", "note"):
-        if k in kv and kv[k] is not None:
+    for k, v in (("name", name), ("status", status), ("note", note)):
+        if v is not None:
             fields.append(f"{k}=?")
-            args.append(kv[k])
+            args.append(v)
     if fields:
         fields.append("updated_at=?")
         args.append(int(time.time()))
@@ -491,6 +531,7 @@ def update_person(pid, **kv):
         conn.execute(f"UPDATE persons SET {', '.join(fields)} WHERE id=?", args)
     conn.commit()
     conn.close()
+    return {"ok": True}
 
 
 def merge_person(src_id, dst_id):
@@ -509,6 +550,50 @@ def merge_person(src_id, dst_id):
                  (dst_id, now, src_id))
     conn.commit()
     conn.close()
+
+
+def _person_mean_emb(conn, pid):
+    rows = conn.execute(
+        "SELECT embedding FROM face_samples WHERE person_id=?", (pid,)).fetchall()
+    embs = [np.frombuffer(r["embedding"], dtype=np.float32)
+            for r in rows if r["embedding"]]
+    return np.mean(embs, axis=0) if embs else None
+
+
+def merge_same_names():
+    """合并同名人员（保守策略）：样本均值向量相似度低于阈值时不合并，避免误合。
+
+    返回 {"merged": [{src,dst,name}], "skipped": [...]}。
+    """
+    thr = max(0.30, float(_conf("ai_match_threshold", _MATCH_THR_DEFAULT)) * 0.85)
+    conn = db()
+    groups = conn.execute(
+        """SELECT name, COUNT(*) n, MIN(id) keep FROM persons
+           WHERE merged_into IS NULL GROUP BY name HAVING n > 1""").fetchall()
+    conn.close()
+    merged, skipped = [], []
+    for g in groups:
+        name, keep = g["name"], g["keep"]
+        conn = db()
+        others = [x["id"] for x in conn.execute(
+            "SELECT id FROM persons WHERE name=? AND id!=? AND merged_into IS NULL",
+            (name, keep)).fetchall()]
+        conn.close()
+        for oid in others:
+            conn = db()
+            ea, eb = _person_mean_emb(conn, keep), _person_mean_emb(conn, oid)
+            conn.close()
+            if ea is None or eb is None:
+                ok = True  # 一方无样本，允许合并
+            else:
+                denom = np.linalg.norm(ea) * np.linalg.norm(eb)
+                ok = (float(np.dot(ea, eb) / denom) if denom else -1.0) >= thr
+            if ok:
+                merge_person(oid, keep)
+                merged.append({"src": oid, "dst": keep, "name": name})
+            else:
+                skipped.append({"src": oid, "dst": keep, "name": name})
+    return {"merged": merged, "skipped": skipped}
 
 
 def delete_sample(sample_id):

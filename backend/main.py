@@ -457,10 +457,13 @@ def ai_person_update(payload: dict = Body(...)):
     pid = int(payload.get("id") or 0)
     if not pid:
         raise HTTPException(400, "缺少人员 ID")
-    aimod.update_person(pid, name=payload.get("name"), status=payload.get("status"),
-                        note=payload.get("note"))
-    media.op_log("AI 人员更新", f"id={pid} {payload.get('name', '')} {payload.get('status', '')}")
-    return {"ok": True}
+    r = aimod.update_person(pid, name=payload.get("name"), status=payload.get("status"),
+                            note=payload.get("note"))
+    if r.get("merged_into"):
+        media.op_log("AI 人员自动合并", f"id={pid} -> {r['merged_into']}（同名「{r['name']}」）")
+    else:
+        media.op_log("AI 人员更新", f"id={pid} {payload.get('name', '')} {payload.get('status', '')}")
+    return r
 
 
 @app.post("/api/ai/persons/merge", dependencies=[Depends(authed)])
@@ -471,6 +474,13 @@ def ai_person_merge(payload: dict = Body(...)):
     aimod.merge_person(src, dst)
     media.op_log("AI 人员合并", f"{src} -> {dst}")
     return {"ok": True}
+
+
+@app.post("/api/ai/persons/merge-duplicates", dependencies=[Depends(authed)])
+def ai_merge_duplicates():
+    r = aimod.merge_same_names()
+    media.op_log("AI 同名合并", f"合并 {len(r['merged'])} 人，跳过 {len(r['skipped'])} 人")
+    return r
 
 
 @app.post("/api/ai/samples/delete", dependencies=[Depends(authed)])
