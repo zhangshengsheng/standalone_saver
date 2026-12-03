@@ -596,6 +596,19 @@ def merge_same_names():
     return {"merged": merged, "skipped": skipped}
 
 
+def person_videos(person_id):
+    """某人员关联的全部录像（含 AI 分类与缩略图信息）。"""
+    from . import media
+    conn = db()
+    rels = [r["video_rel"] for r in conn.execute(
+        "SELECT DISTINCT video_rel FROM video_person WHERE person_id=? ORDER BY video_rel DESC",
+        (person_id,)).fetchall()]
+    conn.close()
+    aimap = video_ai_map()
+    items = {x["rel"]: x for x in media.list_saved()}
+    return [{**items[rel], "ai": aimap.get(rel)} for rel in rels if rel in items]
+
+
 def video_persons_detail(rel):
     """某条录像识别到的人员及其面孔样本（供 AI 详情编辑）。"""
     conn = db()

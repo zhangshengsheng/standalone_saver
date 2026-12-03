@@ -1467,7 +1467,7 @@ const AiView = {
     const videoCat = ref('all');
     const cfg = reactive({ ai_match_threshold: 0.363, ai_recycle_empty: false, ai_auto_analyze: false });
     const analyzing = ref(false);
-    const detailDlg = reactive({ open: false, person: null, samples: [] });
+    const detailDlg = reactive({ open: false, person: null, samples: [], videos: [] });
     const videoDlg = reactive({ open: false, rel: '', item: null, persons: [] });
     const resultsCard = ref(null);
     const catLabels = { EMPTY: '无人', KNOWN: '已知人员', UNKNOWN: '未知人员', MULTIPLE: '多人',
@@ -1523,6 +1523,7 @@ const AiView = {
     async function openPerson(p) {
       detailDlg.person = p;
       detailDlg.samples = (await api('/api/ai/samples?person_id=' + p.id)).items;
+      detailDlg.videos = (await api('/api/ai/person-videos?person_id=' + p.id)).items;
       detailDlg.open = true;
     }
     async function renamePerson(p) {
@@ -1774,16 +1775,37 @@ const AiView = {
 
       <el-dialog v-model="detailDlg.open" :title="detailDlg.person ? detailDlg.person.name : '人员详情'" width="620px">
         <template v-if="detailDlg.person">
-          <div style="display:flex;flex-wrap:wrap;gap:10px">
-            <div v-for="s in detailDlg.samples" :key="s.id" style="width:120px">
-              <img :src="'/api/ai/snapshot?sample_id=' + s.id"
-                   style="width:120px;height:120px;object-fit:cover;border-radius:10px;background:#131a29"
-                   onerror="this.style.opacity=.2" />
-              <div style="font-size:11px;color:#8b98ad;margin-top:3px">质量 {{ s.quality }}</div>
-              <el-button size="small" type="danger" plain style="margin-top:3px" @click="delSample(s)">删除样本</el-button>
+          <div style="margin-bottom:12px">
+            <div style="color:var(--text-2);font-size:13px;margin-bottom:8px">关联录像（{{ detailDlg.videos.length }} 条，点击播放）</div>
+            <div class="ai-results" v-if="detailDlg.videos.length" style="max-height:230px;overflow-y:auto;padding-right:4px">
+              <div v-for="v in detailDlg.videos" :key="v.rel" class="ai-result" @click="openPlayer(v.rel)">
+                <div class="im">
+                  <img loading="lazy" :src="v.thumb_url" alt="" />
+                  <div class="tag">
+                    <span class="ai-badge" v-if="v.ai" :style="{ color: catColors[v.ai.category], borderColor: catColors[v.ai.category] + '55' }">{{ catLabels[v.ai.category] || v.ai.category }}</span>
+                  </div>
+                </div>
+                <div class="meta">
+                  <div class="t">{{ v.event_time || v.name }}</div>
+                  <div>{{ v.event_label }} · {{ fmtDuration(v.duration) }}</div>
+                </div>
+              </div>
             </div>
+            <el-empty v-else description="暂无关联录像" :image-size="60" />
           </div>
-          <el-empty v-if="!detailDlg.samples.length" description="无样本" />
+          <div style="border-top:1px solid var(--border);padding-top:12px;margin-bottom:4px">
+            <div style="color:var(--text-2);font-size:13px;margin-bottom:8px">面孔样本</div>
+            <div style="display:flex;flex-wrap:wrap;gap:10px">
+              <div v-for="s in detailDlg.samples" :key="s.id" style="width:120px">
+                <img :src="'/api/ai/snapshot?sample_id=' + s.id"
+                     style="width:120px;height:120px;object-fit:cover;border-radius:10px;background:#131a29"
+                     onerror="this.style.opacity=.2" />
+                <div style="font-size:11px;color:#8b98ad;margin-top:3px">质量 {{ s.quality }}</div>
+                <el-button size="small" type="danger" plain style="margin-top:3px" @click="delSample(s)">删除样本</el-button>
+              </div>
+            </div>
+            <el-empty v-if="!detailDlg.samples.length" description="无样本" :image-size="60" />
+          </div>
           <div style="margin-top:12px;display:flex;gap:8px">
             <el-button type="primary" @click="renamePerson(detailDlg.person)">确认命名</el-button>
             <el-button @click="mergePerson(detailDlg.person)">合并到已有人员</el-button>

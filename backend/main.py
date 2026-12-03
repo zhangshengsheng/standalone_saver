@@ -476,6 +476,11 @@ def ai_person_merge(payload: dict = Body(...)):
     return {"ok": True}
 
 
+@app.get("/api/ai/person-videos", dependencies=[Depends(authed)])
+def ai_person_videos(person_id: int):
+    return {"items": aimod.person_videos(person_id)}
+
+
 @app.get("/api/ai/video-detail", dependencies=[Depends(authed)])
 def ai_video_detail(rel: str):
     return aimod.video_persons_detail(rel)
