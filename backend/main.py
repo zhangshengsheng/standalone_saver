@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
-from . import auth, cloud as cloudsvc, media
+from . import ai as aimod, auth, cloud as cloudsvc, media
 from .config import APP_DIR, CONF, conf_update, ensure_dirs
 
 APP_VERSION = "2.0.0"
@@ -25,6 +25,10 @@ app = FastAPI(title="智能锁视频监控中心", version=APP_VERSION, docs_url
 @app.on_event("startup")
 def _startup():
     ensure_dirs()
+    try:
+        aimod.init_db()
+    except Exception:
+        pass
     try:
         media.meta_backfill()
     except Exception:
@@ -375,6 +379,111 @@ def share_media(token: str):
     ext = os.path.splitext(p)[1].lower()
     ctype = {".mp4": "video/mp4", ".ts": "video/mp2t"}.get(ext, "application/octet-stream")
     return FileResponse(p, media_type=ctype)
+
+
+# ---------------- AI 识别 ----------------
+
+@app.get("/api/ai/status", dependencies=[Depends(authed)])
+def ai_status():
+    return {**aimod.models_status(), "stats": aimod.stats(),
+            "queue": aimod.queue_size(),
+            "config": {"ai_match_threshold": float(CONF.get("ai_match_threshold", 0.363)),
+                       "ai_recycle_empty": bool(CONF.get("ai_recycle_empty", False)),
+                       "ai_auto_analyze": bool(CONF.get("ai_auto_analyze", False))}}
+
+
+@app.post("/api/ai/models/download", dependencies=[Depends(authed)])
+def ai_models_download():
+    def job():
+        r = aimod.download_models()
+        media.notify("info" if r.get("ok") else "warning", "AI 模型下载", r.get("message", ""))
+    cloudsvc.run_task("下载 AI 模型", job)
+    return {"ok": True}
+
+
+@app.get("/api/ai/videos", dependencies=[Depends(authed)])
+def ai_videos(category: str = "", page: int = 1, page_size: int = 30):
+    aimap = aimod.video_ai_map()
+    items = media.list_saved()
+    out = []
+    for x in items:
+        a = aimap.get(x["rel"])
+        if category and category != "all" and (a or {}).get("category") != category:
+            continue
+        out.append({**x, "ai": a})
+    page_items, meta_info = _paginate(out, page, page_size)
+    return {**meta_info, "items": page_items,
+            "categories": {"EMPTY": "无人", "KNOWN": "已知人员", "UNKNOWN": "未知人员",
+                           "MULTIPLE": "多人", "UNCERTAIN": "无法确定", "ERROR": "分析失败",
+                           "QUEUED": "排队中"}}
+
+
+@app.post("/api/ai/analyze", dependencies=[Depends(authed)])
+def ai_analyze(payload: dict = Body(default={})):
+    aimap = aimod.video_ai_map()
+    if payload.get("rels"):
+        rels = list(payload["rels"])                      # 指定录像（可 redo）
+    else:
+        rels = [x["rel"] for x in media.list_saved()       # 全部分析未分析的
+                if x["rel"] not in aimap]
+    for rel in rels:
+        aimod.enqueue(rel)
+    return {"ok": True, "queued": len(rels)}
+
+
+@app.get("/api/ai/persons", dependencies=[Depends(authed)])
+def ai_persons(status: str = ""):
+    return {"items": aimod.persons_list(status or None)}
+
+
+@app.get("/api/ai/samples", dependencies=[Depends(authed)])
+def ai_samples(person_id: int):
+    return {"items": aimod.samples_of(person_id)}
+
+
+@app.get("/api/ai/snapshot", dependencies=[Depends(authed)])
+def ai_snapshot(sample_id: int, request: Request):
+    auth.require_auth(request)
+    b64 = aimod.snapshot_b64(sample_id)
+    if not b64:
+        raise HTTPException(404, "快照不存在")
+    import base64 as _b64
+    return Response(_b64.b64decode(b64), media_type="image/jpeg",
+                    headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.post("/api/ai/persons/update", dependencies=[Depends(authed)])
+def ai_person_update(payload: dict = Body(...)):
+    pid = int(payload.get("id") or 0)
+    if not pid:
+        raise HTTPException(400, "缺少人员 ID")
+    aimod.update_person(pid, name=payload.get("name"), status=payload.get("status"),
+                        note=payload.get("note"))
+    media.op_log("AI 人员更新", f"id={pid} {payload.get('name', '')} {payload.get('status', '')}")
+    return {"ok": True}
+
+
+@app.post("/api/ai/persons/merge", dependencies=[Depends(authed)])
+def ai_person_merge(payload: dict = Body(...)):
+    src, dst = int(payload.get("src") or 0), int(payload.get("dst") or 0)
+    if not src or not dst or src == dst:
+        raise HTTPException(400, "合并参数错误")
+    aimod.merge_person(src, dst)
+    media.op_log("AI 人员合并", f"{src} -> {dst}")
+    return {"ok": True}
+
+
+@app.post("/api/ai/samples/delete", dependencies=[Depends(authed)])
+def ai_sample_delete(payload: dict = Body(...)):
+    aimod.delete_sample(int(payload.get("id") or 0))
+    return {"ok": True}
+
+
+@app.post("/api/ai/config", dependencies=[Depends(authed)])
+def ai_config(payload: dict = Body(...)):
+    allowed = ("ai_match_threshold", "ai_recycle_empty", "ai_auto_analyze")
+    conf_update(**{k: payload[k] for k in allowed if k in payload})
+    return {"ok": True}
 
 
 # ---------------- 存储管理 ----------------

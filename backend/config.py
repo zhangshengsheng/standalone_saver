@@ -41,6 +41,10 @@ DEFAULT_CONF = {
     # 低电量提醒
     "battery_warn_enabled": True,
     "battery_warn_threshold": 20,
+    # AI 识别
+    "ai_match_threshold": 0.363,
+    "ai_recycle_empty": False,
+    "ai_auto_analyze": False,
 }
 
 LOCK = threading.RLock()

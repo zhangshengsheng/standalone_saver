@@ -1456,6 +1456,258 @@ const LogsView = {
   </div>`,
 };
 
+/* ---------------- AI 识别 ---------------- */
+const AiView = {
+  setup() {
+    const st = ref(null);
+    const loading = ref(true);
+    const persons = ref([]);
+    const pending = ref([]);
+    const videos = ref([]);
+    const videoCat = ref('all');
+    const cfg = reactive({ ai_match_threshold: 0.363, ai_recycle_empty: false, ai_auto_analyze: false });
+    const analyzing = ref(false);
+    const detailDlg = reactive({ open: false, person: null, samples: [] });
+    const catLabels = { EMPTY: '无人', KNOWN: '已知人员', UNKNOWN: '未知人员', MULTIPLE: '多人',
+                        UNCERTAIN: '无法确定', ERROR: '分析失败', QUEUED: '排队中' };
+    const catColors = { EMPTY: '#6b7994', KNOWN: '#6ee7c2', UNKNOWN: '#ffcf8a', MULTIPLE: '#7aa7ff',
+                        UNCERTAIN: '#c79bff', ERROR: '#ff9aab', QUEUED: '#8b98ad' };
+
+    async function load() {
+      loading.value = true;
+      try {
+        st.value = await api('/api/ai/status');
+        Object.assign(cfg, st.value.config || {});
+        persons.value = (await api('/api/ai/persons?status=known')).items;
+        pending.value = (await api('/api/ai/persons?status=pending')).items;
+        await loadVideos();
+      } catch (e) { ElMessage.error(e.message); }
+      finally { loading.value = false; }
+    }
+    async function loadVideos() {
+      videos.value = (await api('/api/ai/videos?category=' + videoCat.value + '&page_size=60')).items;
+    }
+    async function downloadModels() {
+      await api('/api/ai/models/download', { method: 'POST' });
+      ElMessage.success('模型下载任务已开始');
+      poll();
+    }
+    let timer = null;
+    function poll() {
+      clearInterval(timer);
+      timer = setInterval(async () => {
+        if (!st.value || (!st.value.downloading && !st.value.queue && !analyzing.value)) { clearInterval(timer); await load(); return; }
+        try { st.value = await api('/api/ai/status'); } catch (e) {}
+      }, 3000);
+    }
+    async function analyzeAll() {
+      analyzing.value = true;
+      try {
+        const r = await api('/api/ai/analyze', { method: 'POST', body: {} });
+        ElMessage.success(`已加入 ${r.queued} 条分析任务`);
+        poll();
+      } catch (e) { ElMessage.error(e.message); }
+      finally { analyzing.value = false; }
+    }
+    async function analyzeOne(rel) {
+      await api('/api/ai/analyze', { method: 'POST', body: { rels: [rel] } });
+      ElMessage.success('已加入分析队列');
+      poll();
+    }
+    async function saveCfg() {
+      await api('/api/ai/config', { method: 'POST', body: { ...cfg } });
+      ElMessage.success('已保存');
+    }
+    async function openPerson(p) {
+      detailDlg.person = p;
+      detailDlg.samples = (await api('/api/ai/samples?person_id=' + p.id)).items;
+      detailDlg.open = true;
+    }
+    async function renamePerson(p) {
+      try {
+        const { value } = await ElMessageBox.prompt('人员名称', '重命名', { inputValue: p.name });
+        await api('/api/ai/persons/update', { method: 'POST', body: { id: p.id, name: value, status: p.status === 'pending' ? 'known' : p.status } });
+        ElMessage.success('已更新');
+        detailDlg.open = false;
+        load();
+      } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败'); }
+    }
+    async function ignorePerson(p) {
+      await api('/api/ai/persons/update', { method: 'POST', body: { id: p.id, status: 'ignored' } });
+      ElMessage.success('已忽略');
+      load();
+    }
+    async function mergePerson(p) {
+      try {
+        const list = persons.value.filter(x => x.id !== p.id);
+        if (!list.length) { ElMessage.warning('没有可合并的已知人员'); return; }
+        const { value } = await ElMessageBox.prompt(
+          '合并到已有人员，输入其 ID：\n' + list.slice(0, 10).map(x => `${x.id} = ${x.name}`).join('\n'),
+          '合并人员', { inputPattern: /^\d+$/ });
+        await api('/api/ai/persons/merge', { method: 'POST', body: { src: p.id, dst: Number(value) } });
+        ElMessage.success('已合并');
+        detailDlg.open = false;
+        load();
+      } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败'); }
+    }
+    async function delSample(s) {
+      await api('/api/ai/samples/delete', { method: 'POST', body: { id: s.id } });
+      ElMessage.success('样本已删除');
+      if (detailDlg.person) detailDlg.samples = (await api('/api/ai/samples?person_id=' + detailDlg.person.id)).items;
+    }
+    onMounted(load);
+    return { st, loading, persons, pending, videos, videoCat, cfg, analyzing, detailDlg,
+             catLabels, catColors, load, loadVideos, downloadModels, analyzeAll, analyzeOne,
+             saveCfg, openPerson, renamePerson, ignorePerson, mergePerson, delSample,
+             fmtSize, fmtDuration };
+  },
+  template: `
+  <div v-loading="loading" class="page">
+    <div class="page-head"><h2>AI 识别</h2>
+      <el-button v-if="st" type="primary" plain :loading="analyzing" @click="analyzeAll"
+                 :disabled="!st.ready">分析全部录像</el-button>
+    </div>
+
+    <div class="grid" v-if="st">
+      <div class="card">
+        <div class="card-title">模型状态</div>
+        <div v-for="(m, k) in st.models" :key="k" class="row" style="display:flex;justify-content:space-between;padding:6px 0">
+          <span>{{ m.file }}</span>
+          <span :style="{ color: m.ready ? '#6ee7c2' : '#ffcf8a' }">{{ m.ready ? '就绪' : '未下载' }}</span>
+        </div>
+        <div class="row" style="display:flex;justify-content:space-between;padding:6px 0">
+          <span>OpenCV</span>
+          <span :style="{ color: st.opencv ? '#6ee7c2' : '#ff9aab' }">{{ st.opencv ? '已安装' : '未安装' }}</span>
+        </div>
+        <el-button v-if="!st.ready" size="small" type="primary" :loading="st.downloading"
+                   @click="downloadModels" style="margin-top:8px">下载模型</el-button>
+        <el-alert v-if="st.error" :title="st.error" type="error" :closable="false" style="margin-top:8px" />
+        <div v-if="st.queue" style="margin-top:8px;color:#ffcf8a;font-size:13px">分析队列剩余 {{ st.queue }} 条</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">识别统计</div>
+        <div class="row" style="display:flex;justify-content:space-between;padding:6px 0"
+             v-for="(n, c) in (st.stats.videos || {})" :key="c">
+          <span :style="{ color: catColors[c] || '#e6ecf7' }">{{ catLabels[c] || c }}</span><span>{{ n }}</span>
+        </div>
+        <div class="row" style="display:flex;justify-content:space-between;padding:6px 0;border-top:1px solid rgba(148,170,210,.12);margin-top:6px">
+          <span>已知人员</span><span>{{ (st.stats.persons.known || 0) }}</span>
+        </div>
+        <div class="row" style="display:flex;justify-content:space-between;padding:6px 0">
+          <span>待确认人员</span><span>{{ (st.stats.persons.pending || 0) }}</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">识别设置</div>
+        <el-form label-width="110px" size="small">
+          <el-form-item label="匹配阈值">
+            <el-input-number v-model="cfg.ai_match_threshold" :min="0.2" :max="0.8" :step="0.01" />
+          </el-form-item>
+          <el-form-item label="无人进回收站">
+            <el-switch v-model="cfg.ai_recycle_empty" />
+          </el-form-item>
+          <el-form-item>
+            <el-button type="primary" size="small" @click="saveCfg">保存设置</el-button>
+          </el-form-item>
+        </el-form>
+        <div style="color:#9aa8c0;font-size:12px">0.363 为 OpenCV SFace 余弦相似度默认阈值，建议用真实录像校准</div>
+      </div>
+    </div>
+
+    <div class="card" v-if="pending.length">
+      <div class="card-title">待确认人员 ({{ pending.length }})</div>
+      <div style="display:flex;flex-wrap:wrap;gap:14px">
+        <div v-for="p in pending" :key="p.id" style="width:150px;text-align:center">
+          <div style="width:110px;height:110px;margin:0 auto;border-radius:12px;overflow:hidden;background:#131a29;cursor:pointer" @click="openPerson(p)">
+            <img v-if="p.first_sample" :src="'/api/ai/snapshot?sample_id=' + p.first_sample"
+                 style="width:110px;height:110px;object-fit:cover" />
+            <div v-else style="line-height:110px;color:#6b7994">无快照</div>
+          </div>
+          <div style="margin-top:6px;font-size:13px">{{ p.name }}</div>
+          <div style="margin-top:4px;display:flex;justify-content:center;gap:4px">
+            <el-button size="small" type="primary" @click="renamePerson(p)">确认</el-button>
+            <el-button size="small" @click="ignorePerson(p)">忽略</el-button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title" style="display:flex;justify-content:space-between;align-items:center">
+        <span>人员库 ({{ persons.length }})</span>
+      </div>
+      <el-table :data="persons" style="width:100%" size="small">
+        <el-table-column prop="id" label="ID" width="60" />
+        <el-table-column prop="name" label="名称" min-width="140" />
+        <el-table-column prop="samples" label="样本" width="70" />
+        <el-table-column prop="videos" label="关联录像" width="90" />
+        <el-table-column prop="note" label="备注" min-width="120" show-overflow-tooltip />
+        <el-table-column label="操作" width="180">
+          <template #default="{ row }">
+            <el-button size="small" @click="renamePerson(row)">改名</el-button>
+            <el-button size="small" @click="mergePerson(row)">合并</el-button>
+            <el-button size="small" type="warning" plain @click="ignorePerson(row)">忽略</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <el-empty v-if="!persons.length" description="暂无已知人员，分析录像后在「待确认」中创建" />
+    </div>
+
+    <div class="card">
+      <div class="card-title" style="display:flex;justify-content:space-between;align-items:center">
+        <span>识别结果</span>
+        <el-select v-model="videoCat" size="small" style="width:140px" @change="loadVideos">
+          <el-option label="全部分类" value="all" />
+          <el-option v-for="(l, c) in catLabels" :key="c" :label="l" :value="c" />
+        </el-select>
+      </div>
+      <el-table :data="videos" style="width:100%" size="small">
+        <el-table-column prop="event_time" label="时间" width="170" />
+        <el-table-column prop="event_label" label="事件" width="110" />
+        <el-table-column label="AI 分类" width="100">
+          <template #default="{ row }">
+            <span v-if="row.ai" :style="{ color: catColors[row.ai.category] || '#e6ecf7' }">{{ catLabels[row.ai.category] || row.ai.category }}</span>
+            <span v-else style="color:#6b7994">未分析</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="人数" width="70">
+          <template #default="{ row }">{{ row.ai ? row.ai.person_count : '—' }}</template>
+        </el-table-column>
+        <el-table-column prop="duration" label="时长" width="80">
+          <template #default="{ row }">{{ fmtDuration(row.duration) }}</template>
+        </el-table-column>
+        <el-table-column prop="name" label="文件" min-width="200" show-overflow-tooltip />
+        <el-table-column label="操作" width="90">
+          <template #default="{ row }">
+            <el-button size="small" @click="analyzeOne(row.rel)">分析</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <el-dialog v-model="detailDlg.open" :title="detailDlg.person ? detailDlg.person.name : '人员详情'" width="620px">
+      <template v-if="detailDlg.person">
+        <div style="display:flex;flex-wrap:wrap;gap:10px">
+          <div v-for="s in detailDlg.samples" :key="s.id" style="width:120px">
+            <img :src="'/api/ai/snapshot?sample_id=' + s.id"
+                 style="width:120px;height:120px;object-fit:cover;border-radius:10px;background:#131a29"
+                 onerror="this.style.opacity=.2" />
+            <div style="font-size:11px;color:#8b98ad;margin-top:3px">质量 {{ s.quality }}</div>
+            <el-button size="small" type="danger" plain style="margin-top:3px" @click="delSample(s)">删除样本</el-button>
+          </div>
+        </div>
+        <el-empty v-if="!detailDlg.samples.length" description="无样本" />
+        <div style="margin-top:12px;display:flex;gap:8px">
+          <el-button type="primary" @click="renamePerson(detailDlg.person)">确认命名</el-button>
+          <el-button @click="mergePerson(detailDlg.person)">合并到已有人员</el-button>
+        </div>
+      </template>
+    </el-dialog>
+  </div>`,
+};
+
 /* ---------------- 路由与外壳 ---------------- */
 const ROUTES = [
   { path: '/', label: '监控首页', icon: 'Odometer' },
@@ -1465,6 +1717,7 @@ const ROUTES = [
   { path: '/devices', label: '设备管理', icon: 'Cpu' },
   { path: '/notifications', label: '消息通知', icon: 'ChatDotRound' },
   { path: '/cloud', label: '云端录像', icon: 'Cloudy' },
+  { path: '/ai', label: 'AI 识别', icon: 'MagicStick' },
   { path: '/recycle', label: '回收站', icon: 'Delete' },
   { path: '/settings', label: '系统设置', icon: 'Setting' },
   { path: '/logs', label: '运行日志', icon: 'Document' },
@@ -1472,6 +1725,7 @@ const ROUTES = [
 const VIEWS = {
   '/': DashboardView, '/videos': VideosView, '/events': EventsView, '/storage': StorageView,
   '/devices': DevicesView, '/notifications': NotificationsView, '/cloud': CloudView,
+  '/ai': AiView,
   '/recycle': RecycleView, '/settings': SettingsView, '/logs': LogsView,
 };
 

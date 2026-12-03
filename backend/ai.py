@@ -1,0 +1,575 @@
+"""AI 识别服务：模型自动下载、抽帧、人体/人脸检测、特征匹配与人员库（SQLite）。
+
+首版实现（务实方案）：
+- 人脸检测: YuNet (OpenCV Zoo ONNX, cv2.FaceDetectorYN)
+- 人脸特征: SFace (OpenCV Zoo ONNX, cv2.FaceRecognizerSF)
+- 人体检测: OpenCV HOG 行人检测器（无需下载模型，CPU 可用；OpenVINO OMZ 模型作为后续优化）
+- 分类: EMPTY(无人) / KNOWN / UNKNOWN / UNCERTAIN / ERROR
+"""
+import base64
+import hashlib
+import json
+import os
+import queue
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+
+import numpy as np
+
+from .config import APP_DIR, CONF, DATA_DIR, LOCK, runtime_save
+
+DB_FILE = os.path.join(DATA_DIR, "ai.db")
+MODEL_DIR = os.environ.get("WB_MODEL_DIR") or os.path.join(DATA_DIR, "models")
+
+MODELS = {
+    "yunet": {
+        "file": "face_detection_yunet_2023mar.onnx",
+        "url": "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+        "min_size": 100_000,
+    },
+    "sface": {
+        "file": "face_recognition_sface_2021dec.onnx",
+        "url": "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
+        "min_size": 1_000_000,
+    },
+}
+
+_MATCH_THR_DEFAULT = 0.363   # SFace 余弦相似度官方默认阈值
+MAX_FRAMES = 30
+
+_state = {"downloading": False, "error": "", "done_at": 0}
+_work_q: "queue.Queue[str]" = queue.Queue()
+_worker = None
+_cv = None  # 惰性加载的 cv2
+
+
+def _cv2():
+    global _cv
+    if _cv is None:
+        import cv2
+        _cv = cv2
+    return _cv
+
+
+def human_log(msg):
+    try:
+        from . import media
+        media.notify("info", "AI 识别", msg)
+    except Exception:
+        pass
+
+
+# ---------------- 数据库 ----------------
+
+def db():
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    conn = db()
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS persons(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      note TEXT DEFAULT '',
+      created_at INTEGER, updated_at INTEGER,
+      merged_into INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS face_samples(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      person_id INTEGER NOT NULL,
+      video_rel TEXT DEFAULT '',
+      ts REAL DEFAULT 0,
+      snapshot TEXT DEFAULT '',
+      quality REAL DEFAULT 0,
+      embedding BLOB,
+      model_version TEXT DEFAULT '',
+      verified INTEGER DEFAULT 0,
+      created_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS video_person(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      video_rel TEXT NOT NULL,
+      person_id INTEGER NOT NULL,
+      confidence REAL DEFAULT 0,
+      match_type TEXT DEFAULT '',
+      first_seen REAL DEFAULT 0,
+      last_seen REAL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS video_ai(
+      rel TEXT PRIMARY KEY,
+      category TEXT DEFAULT '',
+      person_count INTEGER DEFAULT 0,
+      face_count INTEGER DEFAULT 0,
+      frames INTEGER DEFAULT 0,
+      analyzed_at INTEGER,
+      error TEXT DEFAULT '',
+      duration REAL DEFAULT 0
+    );
+    """)
+    conn.commit()
+    conn.close()
+
+
+def _conf(name, default):
+    return CONF.get(name, default)
+
+
+def _faces_root():
+    d = os.path.join(CONF.get("save_dir") or os.path.join(APP_DIR, "lock_videos_web"), ".ai_faces")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+# ---------------- 模型管理 ----------------
+
+def models_status():
+    items = {}
+    for key, m in MODELS.items():
+        p = os.path.join(MODEL_DIR, m["file"])
+        ok = os.path.isfile(p) and os.path.getsize(p) >= m["min_size"]
+        items[key] = {"file": m["file"], "ready": ok,
+                      "size": os.path.getsize(p) if os.path.isfile(p) else 0}
+    return {"models": items, "ready": all(x["ready"] for x in items.values()),
+            "downloading": _state["downloading"], "error": _state["error"],
+            "model_dir": MODEL_DIR, "opencv": _opencv_ready()}
+
+
+def _opencv_ready():
+    try:
+        import cv2  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def download_models():
+    """下载缺失模型（阻塞，含校验与重试）。"""
+    if _state["downloading"]:
+        return {"ok": False, "message": "下载进行中"}
+    if not _opencv_ready():
+        return {"ok": False, "message": "未安装 opencv-python-headless"}
+    os.makedirs(MODEL_DIR, exist_ok=True)
+    _state.update(downloading=True, error="")
+    try:
+        import urllib.request
+        for key, m in MODELS.items():
+            p = os.path.join(MODEL_DIR, m["file"])
+            if os.path.isfile(p) and os.path.getsize(p) >= m["min_size"]:
+                continue
+            last_err = ""
+            for attempt in range(3):
+                try:
+                    tmp = p + ".part"
+                    urllib.request.urlretrieve(m["url"], tmp)
+                    if os.path.getsize(tmp) < m["min_size"]:
+                        raise IOError("文件不完整")
+                    os.replace(tmp, p)
+                    last_err = ""
+                    break
+                except Exception as e:
+                    last_err = f"{type(e).__name__}: {str(e)[:120]}"
+                    time.sleep(2 * (attempt + 1))
+            if last_err:
+                _state["error"] = f"{m['file']} 下载失败: {last_err}"
+                return {"ok": False, "message": _state["error"]}
+        _state["done_at"] = int(time.time())
+        # 记录 manifest（版本/校验和）
+        manifest = {}
+        for key, m in MODELS.items():
+            p = os.path.join(MODEL_DIR, m["file"])
+            h = hashlib.sha256()
+            with open(p, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            manifest[m["file"]] = {"sha256": h.hexdigest(), "size": os.path.getsize(p),
+                                   "downloaded_at": int(time.time())}
+        json.dump(manifest, open(os.path.join(MODEL_DIR, "manifest.json"), "w",
+                                 encoding="utf-8"), indent=1)
+        return {"ok": True, "message": "模型已就绪"}
+    finally:
+        _state["downloading"] = False
+
+
+def _detectors():
+    cv2 = _cv2()
+    st = models_status()
+    if not st["ready"]:
+        raise RuntimeError("模型未就绪，请先在「AI 识别」页面下载模型")
+    yunet = cv2.FaceDetectorYN.create(
+        os.path.join(MODEL_DIR, MODELS["yunet"]["file"]), "", (320, 320),
+        score_threshold=0.6)
+    sface = cv2.FaceRecognizerSF.create(
+        os.path.join(MODEL_DIR, MODELS["sface"]["file"]), "")
+    hog = cv2.HOGDescriptor()
+    hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+    return yunet, sface, hog
+
+
+# ---------------- 抽帧 ----------------
+
+def _extract_frames(video_path, duration):
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        raise RuntimeError("未安装 ffmpeg")
+    fps = 1.0
+    if duration and duration > 60:
+        fps = max(0.2, round(MAX_FRAMES / duration, 2))
+    tmpd = tempfile.mkdtemp(prefix="aiframes_")
+    try:
+        r = subprocess.run([ff, "-y", "-loglevel", "error", "-i", video_path,
+                            "-vf", f"fps={fps},scale=640:-2", "-q:v", "5",
+                            os.path.join(tmpd, "f_%03d.jpg")],
+                           capture_output=True, timeout=120)
+        if r.returncode != 0:
+            raise RuntimeError("抽帧失败: " + r.stderr.decode(errors="replace")[:150])
+        frames = sorted(os.listdir(tmpd))
+        if not frames:
+            raise RuntimeError("抽帧结果为空")
+        return tmpd, frames
+    except Exception:
+        shutil.rmtree(tmpd, ignore_errors=True)
+        raise
+
+
+# ---------------- 人员匹配 ----------------
+
+def _known_embeddings(conn, include_pending=True):
+    rows = conn.execute(
+        """SELECT s.person_id, s.embedding, s.quality, p.status
+           FROM face_samples s JOIN persons p ON p.id = s.person_id
+           WHERE p.merged_into IS NULL AND (? OR p.status != 'pending')""",
+        (include_pending,)).fetchall()
+    return [(r["person_id"], np.frombuffer(r["embedding"], dtype=np.float32), r["status"])
+            for r in rows if r["embedding"]]
+
+
+def _match_person(conn, feat):
+    thr = float(_conf("ai_match_threshold", _MATCH_THR_DEFAULT))
+    best_id, best_sim = None, -1.0
+    for pid, emb, status in _known_embeddings(conn, include_pending=True):
+        denom = (np.linalg.norm(feat) * np.linalg.norm(emb))
+        sim = float(np.dot(feat, emb) / denom) if denom else -1.0
+        if sim > best_sim:
+            best_id, best_sim = pid, sim
+    if best_id is not None and best_sim >= thr:
+        return best_id, best_sim, True
+    return best_id, best_sim, False
+
+
+def _save_face_snapshot(img, box):
+    x, y, w, h = [int(v) for v in box[:4]]
+    hgt, wid = img.shape[:2]
+    x, y = max(0, x), max(0, y)
+    w, h = min(w, wid - x), min(h, hgt - y)
+    if w <= 0 or h <= 0:
+        return None
+    crop = img[y:y + h, x:x + w]
+    d = os.path.join(_faces_root(), str(int(time.time() * 1000)))
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, "face.jpg")
+    _cv2().imwrite(p, crop)
+    return p
+
+
+# ---------------- 分析管线 ----------------
+
+def analyze_video(rel):
+    """分析单个录像并落库。返回分类。"""
+    from . import media
+    src = media.safe_join(rel)
+    if not os.path.isfile(src):
+        raise FileNotFoundError(rel)
+    conn = db()
+    try:
+        yunet, sface, hog = _detectors()
+    except RuntimeError as e:
+        conn.close()
+        _mark(rel, "ERROR", 0, 0, 0, str(e), 0)
+        raise
+
+    duration = media.find_saved(rel).get("duration") if media.find_saved(rel) else None
+    tmpd = frames = None
+    person_hits = face_hits = 0
+    thr = float(_conf("ai_match_threshold", _MATCH_THR_DEFAULT))
+    now = int(time.time())
+    matched = {}  # pid -> [first_seen, last_seen, conf]
+    unknown_feats = []  # (feat, ts, quality, box, img)
+    error = ""
+    try:
+        tmpd, files = _extract_frames(src, duration)
+        frames = len(files)
+        for i, fn in enumerate(files):
+            img = _cv2().imread(os.path.join(tmpd, fn))
+            if img is None:
+                continue
+            ts = i / max(1.0, frames / (duration or frames))
+            # 人体检测（HOG）
+            try:
+                rects, _w = hog.detectMultiScale(img, winStride=(8, 8), scale=1.05)
+                if len(rects):
+                    person_hits += 1
+            except Exception:
+                pass
+            # 人脸检测
+            hgt, wid = img.shape[:2]
+            yunet.setInputSize((wid, hgt))
+            ok, faces = yunet.detect(img)
+            if faces is not None and len(faces):
+                for frow in faces[:3]:
+                    score = float(frow[14])
+                    if score < 0.6:
+                        continue
+                    face_hits += 1
+                    try:
+                        aligned = sface.alignCrop(img, frow)
+                        feat = np.array(sface.feature(aligned), dtype=np.float32).flatten()
+                    except Exception:
+                        continue
+                    pid, sim, is_match = _match_person(conn, feat)
+                    if is_match:
+                        rec = matched.setdefault(pid, [ts, ts, sim])
+                        rec[0] = min(rec[0], ts)
+                        rec[1] = max(rec[1], ts)
+                        rec[2] = max(rec[2], sim)
+                        conn.execute(
+                            "UPDATE persons SET updated_at=? WHERE id=?", (now, pid))
+                    else:
+                        unknown_feats.append((feat, ts, score, frow, img))
+        conn.commit()
+    except Exception as e:
+        error = f"{type(e).__name__}: {str(e)[:200]}"
+    finally:
+        if tmpd:
+            shutil.rmtree(tmpd, ignore_errors=True)
+
+    if error:
+        cat = "ERROR"
+        _mark(rel, cat, 0, face_hits, frames or 0, error, duration or 0)
+        conn.close()
+        return cat
+
+    # 未知人脸 → 复用已有 pending 或新建 pending 人员
+    for feat, ts, q, box, img in unknown_feats:
+        pid, sim, is_match = _match_person(conn, feat)
+        if is_match and pid in matched:
+            rec = matched[pid]
+            rec[0], rec[1] = min(rec[0], ts), max(rec[1], ts)
+            rec[2] = max(rec[2], sim)
+            continue
+        if is_match:  # 匹配到 pending 人员 → 追加样本
+            _add_sample(conn, pid, rel, ts, img, box, q, feat, now)
+            continue
+        pid = conn.execute(
+            "INSERT INTO persons(name,status,created_at,updated_at) VALUES(?,?,?,?)",
+            (f"待确认人员_{now}", "pending", now, now)).lastrowid
+        _add_sample(conn, pid, rel, ts, img, box, q, feat, now)
+        matched[pid] = [ts, ts, sim if sim > 0 else 0.0]
+
+    for pid, (fs, ls, cf) in matched.items():
+        conn.execute(
+            """INSERT INTO video_person(video_rel,person_id,confidence,match_type,
+               first_seen,last_seen) VALUES(?,?,?,?,?,?)""",
+            (rel, pid, round(cf, 4),
+             "known" if _person_status(conn, pid) == "known" else "pending", fs, ls))
+
+    pcount = len(matched)
+    if pcount:
+        cat = "MULTIPLE" if pcount > 1 else "UNKNOWN"
+        known = [_person_status(conn, p) == "known" for p in matched]
+        if all(known):
+            cat = "KNOWN"
+        elif any(known):
+            cat = "MULTIPLE"
+    elif person_hits or face_hits:
+        cat = "UNCERTAIN"
+    else:
+        cat = "EMPTY"
+    conn.commit()
+    _mark(rel, cat, pcount, face_hits, frames, "", duration or 0)
+    conn.close()
+
+    if cat == "EMPTY" and _conf("ai_recycle_empty", False):
+        try:
+            with LOCK:
+                media.move_to_recycle(rel)
+            human_log(f"无人录像已移入回收站: {rel}")
+        except Exception:
+            pass
+    human_log(f"分析完成 [{cat}]: {rel}")
+    return cat
+
+
+def _person_status(conn, pid):
+    r = conn.execute("SELECT status FROM persons WHERE id=?", (pid,)).fetchone()
+    return r["status"] if r else ""
+
+
+def _add_sample(conn, pid, rel, ts, img, box, quality, feat, now):
+    snap = _save_face_snapshot(img, box) or ""
+    conn.execute(
+        """INSERT INTO face_samples(person_id,video_rel,ts,snapshot,quality,
+           embedding,model_version,created_at)
+           VALUES(?,?,?,?,?,?,?,?)""",
+        (pid, rel, round(ts, 2), snap, round(float(quality), 3),
+         feat.astype(np.float32).tobytes(), "sface_2021dec", now))
+
+
+def _mark(rel, category, pcount, fcount, frames, error, duration):
+    conn = db()
+    conn.execute(
+        """INSERT INTO video_ai(rel,category,person_count,face_count,frames,
+           analyzed_at,error,duration) VALUES(?,?,?,?,?,?,?,?)
+           ON CONFLICT(rel) DO UPDATE SET category=?,person_count=?,face_count=?,
+           frames=?,analyzed_at=?,error=?,duration=?""",
+        (rel, category, pcount, fcount, frames, int(time.time()), error,
+         duration, category, pcount, fcount, frames, int(time.time()), error, duration))
+    conn.commit()
+    conn.close()
+
+
+# ---------------- 查询与操作 ----------------
+
+def video_ai_map():
+    conn = db()
+    rows = conn.execute("SELECT rel, category, person_count, face_count, analyzed_at, error FROM video_ai").fetchall()
+    conn.close()
+    return {r["rel"]: dict(r) for r in rows}
+
+
+def persons_list(status=None):
+    conn = db()
+    q = """SELECT p.*,
+             (SELECT COUNT(*) FROM face_samples s WHERE s.person_id=p.id) samples,
+             (SELECT s.id FROM face_samples s WHERE s.person_id=p.id ORDER BY s.id LIMIT 1) first_sample,
+             (SELECT COUNT(DISTINCT vp.video_rel) FROM video_person vp WHERE vp.person_id=p.id) videos
+           FROM persons p WHERE p.merged_into IS NULL"""
+    args = ()
+    if status:
+        q += " AND p.status=?"
+        args = (status,)
+    q += " ORDER BY p.updated_at DESC"
+    rows = [dict(r) for r in conn.execute(q, args).fetchall()]
+    conn.close()
+    return rows
+
+
+def samples_of(person_id):
+    conn = db()
+    rows = [dict(r) for r in conn.execute(
+        "SELECT id, video_rel, ts, snapshot, quality, verified, created_at FROM face_samples "
+        "WHERE person_id=? ORDER BY id DESC", (person_id,)).fetchall()]
+    conn.close()
+    return rows
+
+
+def sample_snapshot_path(sample_id):
+    conn = db()
+    r = conn.execute("SELECT snapshot FROM face_samples WHERE id=?", (sample_id,)).fetchone()
+    conn.close()
+    return r["snapshot"] if r else None
+
+
+def update_person(pid, **kv):
+    conn = db()
+    fields, args = [], []
+    for k in ("name", "status", "note"):
+        if k in kv and kv[k] is not None:
+            fields.append(f"{k}=?")
+            args.append(kv[k])
+    if fields:
+        fields.append("updated_at=?")
+        args.append(int(time.time()))
+        args.append(pid)
+        conn.execute(f"UPDATE persons SET {', '.join(fields)} WHERE id=?", args)
+    conn.commit()
+    conn.close()
+
+
+def merge_person(src_id, dst_id):
+    conn = db()
+    now = int(time.time())
+    conn.execute("UPDATE face_samples SET person_id=? WHERE person_id=?", (dst_id, src_id))
+    conn.execute("UPDATE video_person SET person_id=? WHERE person_id=?", (dst_id, src_id))
+    s = conn.execute("SELECT name, note FROM persons WHERE id=?", (src_id,)).fetchone()
+    d = conn.execute("SELECT name, note FROM persons WHERE id=?", (dst_id,)).fetchone()
+    if s and d:
+        note = (d["note"] or "")
+        extra = f"; 合并自「{s['name']}」" + (f"({s['note']})" if s["note"] else "")
+        conn.execute("UPDATE persons SET note=?, updated_at=? WHERE id=?",
+                     (note + extra, now, dst_id))
+    conn.execute("UPDATE persons SET status='merged', merged_into=?, updated_at=? WHERE id=?",
+                 (dst_id, now, src_id))
+    conn.commit()
+    conn.close()
+
+
+def delete_sample(sample_id):
+    conn = db()
+    r = conn.execute("SELECT snapshot FROM face_samples WHERE id=?", (sample_id,)).fetchone()
+    conn.execute("DELETE FROM face_samples WHERE id=?", (sample_id,))
+    conn.commit()
+    conn.close()
+    if r and r["snapshot"] and os.path.isfile(r["snapshot"]):
+        try:
+            os.remove(r["snapshot"])
+        except OSError:
+            pass
+
+
+def stats():
+    conn = db()
+    cats = dict(conn.execute(
+        "SELECT category, COUNT(*) FROM video_ai GROUP BY category").fetchall())
+    persons = dict(conn.execute(
+        "SELECT status, COUNT(*) FROM persons WHERE merged_into IS NULL GROUP BY status").fetchall())
+    conn.close()
+    return {"videos": cats, "persons": persons}
+
+
+# ---------------- 后台任务 ----------------
+
+def _worker_loop():
+    while True:
+        rel = _work_q.get()
+        try:
+            analyze_video(rel)
+        except Exception:
+            pass
+        finally:
+            _work_q.task_done()
+
+
+def enqueue(rel):
+    global _worker
+    init_db()
+    if _worker is None or not _worker.is_alive():
+        _worker = threading.Thread(target=_worker_loop, daemon=True)
+        _worker.start()
+    conn = db()
+    conn.execute("""INSERT INTO video_ai(rel,category,person_count,face_count,frames,
+                    analyzed_at,error,duration) VALUES(?,?,?,?,?,?,?,?)
+                    ON CONFLICT(rel) DO UPDATE SET analyzed_at=?""",
+                 (rel, "QUEUED", 0, 0, 0, int(time.time()), "", 0, int(time.time())))
+    conn.commit()
+    conn.close()
+    _work_q.put(rel)
+
+
+def queue_size():
+    return _work_q.qsize()
+
+
+def snapshot_b64(sample_id):
+    p = sample_snapshot_path(sample_id)
+    if p and os.path.isfile(p):
+        with open(p, "rb") as f:
+            return base64.b64encode(f.read()).decode()
+    return None
