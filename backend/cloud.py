@@ -438,7 +438,21 @@ def download_one(event):
     if not m3u8:
         media.slog("upload", rel, False, "无法获取 m3u8 清单")
         raise MiCloudError("无法获取 m3u8 清单")
-    final = STATE["cloud"].download_video(m3u8, out, log_fn=elog)
+    # 网络抖动导致的分段损坏重下即可恢复，先本地重试一次再向上抛错
+    final = None
+    last_err = None
+    for attempt in (1, 2):
+        try:
+            final = STATE["cloud"].download_video(m3u8, out, log_fn=elog)
+            break
+        except MiCloudError as e:
+            last_err = e
+            if attempt == 1:
+                elog(f"下载校验失败，重试第 2 次: {e}")
+                time.sleep(5)
+    if final is None:
+        media.slog("upload", rel, False, f"下载失败: {last_err}")
+        raise last_err
     rel_final = os.path.relpath(final, conf["save_dir"]).replace("\\", "/")
     media.meta_set(rel_final, event_ts=int(event["createTime"]), event_time=media.fmt_dt(tim),
                    file_id=event.get("fileId"), event_type=event.get("eventType") or "",

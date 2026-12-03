@@ -612,19 +612,38 @@ class MiCloud:
                     except Exception as e:
                         log_fn(f"  key 下载重试: {e}")
                         time.sleep(8)
+                if not key_hex:
+                    raise MiCloudError("解密密钥下载失败，无法安全保存录像")
 
             ts_parts = []
             for idx, (url, iv) in enumerate(segs):
                 data = None
-                for _ in range(3):
+                last_err = ""
+                for _ in range(4):
                     try:
-                        data = self._req(url).read()
+                        rsp = self._req(url)
+                        expect = rsp.headers.get("Content-Length")
+                        raw = rsp.read()
+                        # 连接中断时 read() 只返回半截数据且不报错，
+                        # 用 Content-Length 校验完整性，不足则重试
+                        if expect and len(raw) != int(expect):
+                            last_err = f"数据不完整 {len(raw)}/{expect} 字节"
+                            log_fn(f"  分段{idx}重试: {last_err}")
+                            time.sleep(5)
+                            continue
+                        if len(raw) < 1024:
+                            last_err = f"数据过小 {len(raw)} 字节"
+                            log_fn(f"  分段{idx}重试: {last_err}")
+                            time.sleep(5)
+                            continue
+                        data = raw
                         break
                     except Exception as e:
-                        log_fn(f"  分段{idx}重试: {e}")
+                        last_err = str(e)[:120]
+                        log_fn(f"  分段{idx}重试: {last_err}")
                         time.sleep(8)
                 if data is None:
-                    raise MiCloudError(f"分段 {idx} 下载失败")
+                    raise MiCloudError(f"分段 {idx} 下载失败: {last_err}")
                 if key_hex and iv:
                     data = aes_decrypt(key_hex, iv, data)
                 p = os.path.join(tmp, f"seg{idx}.ts")
@@ -647,9 +666,27 @@ class MiCloud:
             else:
                 out_path += ".ts" if not out_path.endswith(".ts") else ""
                 shutil.copy(full_ts, out_path)
-            return out_path
+
+            # 最终校验：防止半截分段混进录像库（浏览器/AI 都会解析失败）
+            if self._probe_ok(out_path):
+                return out_path
+            raise MiCloudError("下载校验失败（云端源或网络中断导致数据不完整），已放弃保存，请重试")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    @staticmethod
+    def _probe_ok(path):
+        ff = shutil.which("ffprobe")
+        if not ff:
+            return os.path.isfile(path) and os.path.getsize(path) > 4096
+        try:
+            r = subprocess.run(
+                [ff, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                 "stream=codec_name", "-of", "default=nw=1:nk=1", path],
+                capture_output=True, text=True, timeout=25)
+            return r.returncode == 0 and bool((r.stdout or "").strip())
+        except Exception:
+            return False
 
 
 # ---------------- AES 解密辅助 ----------------

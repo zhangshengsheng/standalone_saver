@@ -224,13 +224,16 @@ def _extract_frames(video_path, duration):
         fps = max(0.2, round(MAX_FRAMES / duration, 2))
     tmpd = tempfile.mkdtemp(prefix="aiframes_")
     try:
-        r = subprocess.run([ff, "-y", "-loglevel", "error", "-i", video_path,
+        r = subprocess.run([ff, "-y", "-loglevel", "error",
+                            # 源文件局部损坏（如云端下载中断）时容忍坏块，尽力解出可用帧
+                            "-err_detect", "ignore_err", "-fflags", "+genpts",
+                            "-i", video_path,
                             "-vf", f"fps={fps},scale=640:-2", "-q:v", "5",
                             os.path.join(tmpd, "f_%03d.jpg")],
                            capture_output=True, timeout=120)
-        if r.returncode != 0:
-            raise RuntimeError("抽帧失败: " + r.stderr.decode(errors="replace")[:150])
         frames = sorted(os.listdir(tmpd))
+        if r.returncode != 0 and not frames:
+            raise RuntimeError("抽帧失败: " + r.stderr.decode(errors="replace")[:150])
         if not frames:
             raise RuntimeError("抽帧结果为空")
         return tmpd, frames
