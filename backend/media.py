@@ -140,7 +140,10 @@ def ensure_web_playable(rel):
     os.makedirs(os.path.dirname(cache), exist_ok=True)
     tmp = cache + "." + str(int(time.time() * 1000)) + ".part.mp4"
     cmd = [
-        ff, "-y", "-i", src,
+        ff, "-y",
+        "-err_detect", "ignore_err",   # 容忍损坏的 NAL 单元，尽力解出可用画面
+        "-fflags", "+genpts",
+        "-i", src,
         "-c:v", "libx264", "-preset", "fast", "-crf", "23",
         "-r", "20",                    # 固定帧率，避免浮动帧率导致解析失败
         "-pix_fmt", "yuv420p",         # 浏览器硬解唯一可靠格式
@@ -164,10 +167,18 @@ def ensure_web_playable(rel):
         except Exception as e:
             _safe_remove(tmp)
             raise PlaybackError("录像转码失败: " + str(e)[:160])
-        if r.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
-            tail = "\n".join((r.stderr or "").strip().splitlines()[-3:])
-            _safe_remove(tmp)
-            raise PlaybackError("录像转码失败: " + (tail or ("ffmpeg 退出码 %s" % r.returncode)))
+        degraded = False
+        if r.returncode != 0:
+            # 源文件数据部分损坏（如云端下载中断）：只要解出了可播放的 H.264
+            # 片段就降级接受，而不是直接报错
+            if (os.path.isfile(tmp) and os.path.getsize(tmp) > 4096
+                    and probe_codec(tmp) == "h264"):
+                degraded = True
+            else:
+                _safe_remove(tmp)
+                tail = "\n".join((r.stderr or "").strip().splitlines()[-3:])
+                raise PlaybackError("录像转码失败（源文件数据可能已损坏，建议重新下载）: "
+                                    + (tail or ("ffmpeg 退出码 %s" % r.returncode)))
         if probe_codec(tmp) != "h264":
             _safe_remove(tmp)
             raise PlaybackError("录像转码输出异常，未能生成 H.264 文件")
@@ -177,6 +188,12 @@ def ensure_web_playable(rel):
         except OSError as e:
             _safe_remove(tmp)
             raise PlaybackError("转码缓存写入失败: " + str(e)[:160])
+        if degraded:
+            try:
+                notify("warning", "录像转码降级",
+                       f"{rel} 源文件数据部分损坏，已转出可播放片段（建议重新下载）")
+            except Exception:
+                pass
     return cache, True
 
 
