@@ -422,6 +422,7 @@ body::before {
 .ai-result:hover { transform: translateY(-3px); border-color: var(--border-strong); }
 .ai-result .im { aspect-ratio: 16 / 10; background: #0d121e; position: relative; }
 .ai-result .im img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ai-result .im video { width: 100%; height: 100%; object-fit: cover; display: block; position: absolute; inset: 0; }
 .ai-result .tag { position: absolute; top: 8px; left: 8px; }
 .ai-result .meta { padding: 10px 12px; font-size: 12.5px; color: var(--text-2); }
 .ai-result .meta .t { color: var(--text-1); font-size: 13px; margin-bottom: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

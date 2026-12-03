@@ -1468,6 +1468,7 @@ const AiView = {
     const cfg = reactive({ ai_match_threshold: 0.363, ai_recycle_empty: false, ai_auto_analyze: false });
     const analyzing = ref(false);
     const detailDlg = reactive({ open: false, person: null, samples: [], videos: [] });
+    const previewRel = ref('');
     const videoDlg = reactive({ open: false, rel: '', item: null, persons: [] });
     const resultsCard = ref(null);
     const catLabels = { EMPTY: '无人', KNOWN: '已知人员', UNKNOWN: '未知人员', MULTIPLE: '多人',
@@ -1524,6 +1525,7 @@ const AiView = {
       detailDlg.person = p;
       detailDlg.samples = (await api('/api/ai/samples?person_id=' + p.id)).items;
       detailDlg.videos = (await api('/api/ai/person-videos?person_id=' + p.id)).items;
+      previewRel.value = '';
       detailDlg.open = true;
     }
     async function renamePerson(p) {
@@ -1594,7 +1596,7 @@ const AiView = {
              resultsCard, catLabels, catColors, load, loadVideos, downloadModels, analyzeAll, analyzeOne,
              saveCfg, openPerson, renamePerson, ignorePerson, mergePerson, delSample,
              catCount, analyzedTotal, mergeSameNames, openVideoDetail, refreshVideoDlg, filterCat,
-             openPlayer, fmtSize, fmtDuration };
+             openPlayer, previewRel, fmtSize, fmtDuration };
   },
   template: `
   <div v-loading="loading" class="page">
@@ -1778,9 +1780,13 @@ const AiView = {
           <div style="margin-bottom:12px">
             <div style="color:var(--text-2);font-size:13px;margin-bottom:8px">关联录像（{{ detailDlg.videos.length }} 条，点击播放）</div>
             <div class="ai-results" v-if="detailDlg.videos.length" style="max-height:230px;overflow-y:auto;padding-right:4px">
-              <div v-for="v in detailDlg.videos" :key="v.rel" class="ai-result" @click="openPlayer(v.rel)">
+              <div v-for="v in detailDlg.videos" :key="v.rel" class="ai-result"
+                   @click="openPlayer(v.rel)"
+                   @mouseenter="previewRel = v.rel" @mouseleave="previewRel = ''">
                 <div class="im">
-                  <img loading="lazy" :src="v.thumb_url" alt="" />
+                  <video v-if="previewRel === v.rel" :src="'/media/' + v.rel" autoplay muted loop
+                         playsinline preload="none"></video>
+                  <img v-else loading="lazy" :src="v.thumb_url" alt="" />
                   <div class="tag">
                     <span class="ai-badge" v-if="v.ai" :style="{ color: catColors[v.ai.category], borderColor: catColors[v.ai.category] + '55' }">{{ catLabels[v.ai.category] || v.ai.category }}</span>
                   </div>
