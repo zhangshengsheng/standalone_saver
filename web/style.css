@@ -400,3 +400,32 @@ body::before {
   .stat .num { font-size: 22px; }
   .player-meta { grid-template-columns: 1fr; }
 }
+
+
+/* ---------------- AI 识别 ---------------- */
+.ai-grid2 { display: grid; grid-template-columns: 1.5fr 1fr; gap: 16px; align-items: start; }
+@media (max-width: 1100px) { .ai-grid2 { grid-template-columns: 1fr; } }
+.ai-faces { display: flex; flex-wrap: wrap; gap: 18px; }
+.ai-face { width: 132px; text-align: center; }
+.ai-face .ava { width: 112px; height: 112px; margin: 0 auto; border-radius: 16px; overflow: hidden;
+  background: #131a29; border: 1px solid var(--border); cursor: pointer; position: relative;
+  transition: transform .18s, border-color .18s, box-shadow .18s; }
+.ai-face .ava:hover { transform: translateY(-3px); border-color: var(--border-strong); box-shadow: 0 16px 34px -20px rgba(0,0,0,.9); }
+.ai-face .ava img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ai-face .ph { line-height: 112px; color: var(--text-3); font-size: 12px; }
+.ai-face .nm { margin-top: 8px; font-size: 13px; color: var(--text-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-face .ops { margin-top: 6px; display: flex; justify-content: center; gap: 4px; }
+.ai-badge { padding: 2px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 650; letter-spacing: .3px; background: rgba(19,26,41,.85); border: 1px solid var(--border); }
+.ai-results { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px; }
+.ai-result { border: 1px solid var(--border); border-radius: 14px; overflow: hidden;
+  background: rgba(19,26,41,.55); position: relative; transition: transform .18s, border-color .18s; }
+.ai-result:hover { transform: translateY(-3px); border-color: var(--border-strong); }
+.ai-result .im { aspect-ratio: 16 / 10; background: #0d121e; position: relative; }
+.ai-result .im img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ai-result .tag { position: absolute; top: 8px; left: 8px; }
+.ai-result .meta { padding: 10px 12px; font-size: 12.5px; color: var(--text-2); }
+.ai-result .meta .t { color: var(--text-1); font-size: 13px; margin-bottom: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-model-row { display: flex; justify-content: space-between; align-items: center; padding: 7px 0;
+  font-size: 13px; color: var(--text-2); border-bottom: 1px dashed rgba(148,170,210,.12); }
+.ai-model-row:last-child { border-bottom: none; }
+@media (max-width: 900px) { .ai-grid2 .stat-grid, .stat-grid[style*="repeat(6"] { grid-template-columns: repeat(3, 1fr) !important; } }

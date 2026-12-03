@@ -1556,155 +1556,160 @@ const AiView = {
       if (detailDlg.person) detailDlg.samples = (await api('/api/ai/samples?person_id=' + detailDlg.person.id)).items;
     }
     onMounted(load);
+    function catCount(c) { return ((st.value || {}).stats || {}).videos?.[c] || 0; }
+    const analyzedTotal = computed(() =>
+      Object.values(((st.value || {}).stats || {}).videos || {}).reduce((a, b) => a + b, 0));
     return { st, loading, persons, pending, videos, videoCat, cfg, analyzing, detailDlg,
              catLabels, catColors, load, loadVideos, downloadModels, analyzeAll, analyzeOne,
              saveCfg, openPerson, renamePerson, ignorePerson, mergePerson, delSample,
-             fmtSize, fmtDuration };
+             catCount, analyzedTotal, fmtSize, fmtDuration };
   },
   template: `
   <div v-loading="loading" class="page">
-    <div class="page-head"><h2>AI 识别</h2>
-      <el-button v-if="st" type="primary" plain :loading="analyzing" @click="analyzeAll"
-                 :disabled="!st.ready">分析全部录像</el-button>
-    </div>
-
-    <div class="grid" v-if="st">
-      <div class="card">
-        <div class="card-title">模型状态</div>
-        <div v-for="(m, k) in st.models" :key="k" class="row" style="display:flex;justify-content:space-between;padding:6px 0">
-          <span>{{ m.file }}</span>
-          <span :style="{ color: m.ready ? '#6ee7c2' : '#ffcf8a' }">{{ m.ready ? '就绪' : '未下载' }}</span>
-        </div>
-        <div class="row" style="display:flex;justify-content:space-between;padding:6px 0">
-          <span>OpenCV</span>
-          <span :style="{ color: st.opencv ? '#6ee7c2' : '#ff9aab' }">{{ st.opencv ? '已安装' : '未安装' }}</span>
-        </div>
-        <el-button v-if="!st.ready" size="small" type="primary" :loading="st.downloading"
-                   @click="downloadModels" style="margin-top:8px">下载模型</el-button>
-        <el-alert v-if="st.error" :title="st.error" type="error" :closable="false" style="margin-top:8px" />
-        <div v-if="st.queue" style="margin-top:8px;color:#ffcf8a;font-size:13px">分析队列剩余 {{ st.queue }} 条</div>
+    <div class="page-head">
+      <div>
+        <div class="title">AI 识别</div>
+        <div class="desc">本地人脸识别 · 人员库自动匹配 · 无人画面自动分类</div>
       </div>
-
-      <div class="card">
-        <div class="card-title">识别统计</div>
-        <div class="row" style="display:flex;justify-content:space-between;padding:6px 0"
-             v-for="(n, c) in (st.stats.videos || {})" :key="c">
-          <span :style="{ color: catColors[c] || '#e6ecf7' }">{{ catLabels[c] || c }}</span><span>{{ n }}</span>
-        </div>
-        <div class="row" style="display:flex;justify-content:space-between;padding:6px 0;border-top:1px solid rgba(148,170,210,.12);margin-top:6px">
-          <span>已知人员</span><span>{{ (st.stats.persons.known || 0) }}</span>
-        </div>
-        <div class="row" style="display:flex;justify-content:space-between;padding:6px 0">
-          <span>待确认人员</span><span>{{ (st.stats.persons.pending || 0) }}</span>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-title">识别设置</div>
-        <el-form label-width="110px" size="small">
-          <el-form-item label="匹配阈值">
-            <el-input-number v-model="cfg.ai_match_threshold" :min="0.2" :max="0.8" :step="0.01" />
-          </el-form-item>
-          <el-form-item label="无人进回收站">
-            <el-switch v-model="cfg.ai_recycle_empty" />
-          </el-form-item>
-          <el-form-item>
-            <el-button type="primary" size="small" @click="saveCfg">保存设置</el-button>
-          </el-form-item>
-        </el-form>
-        <div style="color:#9aa8c0;font-size:12px">0.363 为 OpenCV SFace 余弦相似度默认阈值，建议用真实录像校准</div>
+      <div class="tools">
+        <el-button v-if="st && !st.ready" type="warning" plain :loading="st.downloading" @click="downloadModels">下载模型</el-button>
+        <el-button type="primary" :loading="analyzing" :disabled="st && !st.ready" @click="analyzeAll">分析全部录像</el-button>
+        <el-button circle @click="load"><el-icon><Refresh /></el-icon></el-button>
       </div>
     </div>
 
-    <div class="card" v-if="pending.length">
-      <div class="card-title">待确认人员 ({{ pending.length }})</div>
-      <div style="display:flex;flex-wrap:wrap;gap:14px">
-        <div v-for="p in pending" :key="p.id" style="width:150px;text-align:center">
-          <div style="width:110px;height:110px;margin:0 auto;border-radius:12px;overflow:hidden;background:#131a29;cursor:pointer" @click="openPerson(p)">
-            <img v-if="p.first_sample" :src="'/api/ai/snapshot?sample_id=' + p.first_sample"
-                 style="width:110px;height:110px;object-fit:cover" />
-            <div v-else style="line-height:110px;color:#6b7994">无快照</div>
-          </div>
-          <div style="margin-top:6px;font-size:13px">{{ p.name }}</div>
-          <div style="margin-top:4px;display:flex;justify-content:center;gap:4px">
-            <el-button size="small" type="primary" @click="renamePerson(p)">确认</el-button>
-            <el-button size="small" @click="ignorePerson(p)">忽略</el-button>
+    <template v-if="st">
+      <div class="stat-grid" style="grid-template-columns:repeat(6,1fr)">
+        <div class="stat"><div class="top"><span>已分析</span><span class="ico"><el-icon><DataLine /></el-icon></span></div>
+          <div class="num grad">{{ analyzedTotal }}</div><div class="sub">条录像完成识别</div></div>
+        <div class="stat"><div class="top"><span>已知人员</span><span class="ico" style="background:rgba(110,231,194,.14);color:#6ee7c2"><el-icon><User /></el-icon></span></div>
+          <div class="num" style="color:#6ee7c2">{{ catCount('KNOWN') }}</div><div class="sub">命中人员库</div></div>
+        <div class="stat"><div class="top"><span>未知人员</span><span class="ico" style="background:rgba(255,207,138,.14);color:#ffcf8a"><el-icon><QuestionFilled /></el-icon></span></div>
+          <div class="num" style="color:#ffcf8a">{{ catCount('UNKNOWN') }}</div><div class="sub">待人工确认</div></div>
+        <div class="stat"><div class="top"><span>多人画面</span><span class="ico" style="background:rgba(122,167,255,.14);color:#7aa7ff"><el-icon><UserFilled /></el-icon></span></div>
+          <div class="num" style="color:#7aa7ff">{{ catCount('MULTIPLE') }}</div><div class="sub">多人同时出现</div></div>
+        <div class="stat"><div class="top"><span>无人画面</span><span class="ico" style="background:rgba(107,121,148,.16);color:#8b98ad"><el-icon><VideoPause /></el-icon></span></div>
+          <div class="num" style="color:#8b98ad">{{ catCount('EMPTY') }}</div><div class="sub">空镜头</div></div>
+        <div class="stat"><div class="top"><span>分析失败</span><span class="ico" style="background:rgba(255,154,171,.14);color:#ff9aab"><el-icon><WarningFilled /></el-icon></span></div>
+          <div class="num" style="color:#ff9aab">{{ catCount('ERROR') }}</div><div class="sub">可重新分析</div></div>
+      </div>
+
+      <el-alert v-if="st.error" :title="st.error" type="error" :closable="false" style="margin:14px 0" />
+      <div v-if="st.queue" style="margin:0 0 14px;color:#ffcf8a;font-size:13px">⏳ 分析队列剩余 {{ st.queue }} 条，完成后自动刷新</div>
+
+      <div class="ai-grid2">
+        <div class="card" v-if="pending.length">
+          <div class="card-title">待确认人员 <span style="color:#ffcf8a;font-size:14px">({{ pending.length }})</span></div>
+          <div class="ai-faces">
+            <div v-for="p in pending" :key="p.id" class="ai-face">
+              <div class="ava" @click="openPerson(p)">
+                <img v-if="p.first_sample" :src="'/api/ai/snapshot?sample_id=' + p.first_sample" />
+                <div v-else class="ph">无快照</div>
+              </div>
+              <div class="nm" :title="p.name">{{ p.name }}</div>
+              <div class="ops">
+                <el-button size="small" type="primary" @click="renamePerson(p)">确认</el-button>
+                <el-button size="small" @click="ignorePerson(p)">忽略</el-button>
+              </div>
+            </div>
           </div>
         </div>
-      </div>
-    </div>
 
-    <div class="card">
-      <div class="card-title" style="display:flex;justify-content:space-between;align-items:center">
-        <span>人员库 ({{ persons.length }})</span>
-      </div>
-      <el-table :data="persons" style="width:100%" size="small">
-        <el-table-column prop="id" label="ID" width="60" />
-        <el-table-column prop="name" label="名称" min-width="140" />
-        <el-table-column prop="samples" label="样本" width="70" />
-        <el-table-column prop="videos" label="关联录像" width="90" />
-        <el-table-column prop="note" label="备注" min-width="120" show-overflow-tooltip />
-        <el-table-column label="操作" width="180">
-          <template #default="{ row }">
-            <el-button size="small" @click="renamePerson(row)">改名</el-button>
-            <el-button size="small" @click="mergePerson(row)">合并</el-button>
-            <el-button size="small" type="warning" plain @click="ignorePerson(row)">忽略</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-      <el-empty v-if="!persons.length" description="暂无已知人员，分析录像后在「待确认」中创建" />
-    </div>
+        <div class="card" v-if="persons.length || !pending.length">
+          <div class="card-title">人员库 <span style="color:#8b98ad;font-size:14px">({{ persons.length }})</span></div>
+          <div class="ai-faces" v-if="persons.length">
+            <div v-for="p in persons" :key="p.id" class="ai-face">
+              <div class="ava" @click="openPerson(p)">
+                <img v-if="p.first_sample" :src="'/api/ai/snapshot?sample_id=' + p.first_sample" />
+                <div v-else class="ph">无快照</div>
+              </div>
+              <div class="nm" :title="p.name">{{ p.name }}</div>
+              <div class="ops">
+                <el-button size="small" text type="primary" @click="renamePerson(p)">改名</el-button>
+                <el-button size="small" text @click="mergePerson(p)">合并</el-button>
+              </div>
+            </div>
+          </div>
+          <el-empty v-else description="分析录像后，在此确认新人员" :image-size="72" />
+        </div>
 
-    <div class="card">
-      <div class="card-title" style="display:flex;justify-content:space-between;align-items:center">
-        <span>识别结果</span>
-        <el-select v-model="videoCat" size="small" style="width:140px" @change="loadVideos">
-          <el-option label="全部分类" value="all" />
-          <el-option v-for="(l, c) in catLabels" :key="c" :label="l" :value="c" />
-        </el-select>
-      </div>
-      <el-table :data="videos" style="width:100%" size="small">
-        <el-table-column prop="event_time" label="时间" width="170" />
-        <el-table-column prop="event_label" label="事件" width="110" />
-        <el-table-column label="AI 分类" width="100">
-          <template #default="{ row }">
-            <span v-if="row.ai" :style="{ color: catColors[row.ai.category] || '#e6ecf7' }">{{ catLabels[row.ai.category] || row.ai.category }}</span>
-            <span v-else style="color:#6b7994">未分析</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="人数" width="70">
-          <template #default="{ row }">{{ row.ai ? row.ai.person_count : '—' }}</template>
-        </el-table-column>
-        <el-table-column prop="duration" label="时长" width="80">
-          <template #default="{ row }">{{ fmtDuration(row.duration) }}</template>
-        </el-table-column>
-        <el-table-column prop="name" label="文件" min-width="200" show-overflow-tooltip />
-        <el-table-column label="操作" width="90">
-          <template #default="{ row }">
-            <el-button size="small" @click="analyzeOne(row.rel)">分析</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-    </div>
+        <div>
+          <div class="card" style="margin-bottom:16px">
+            <div class="card-title">模型状态</div>
+            <div class="ai-model-row"><span>YuNet · 人脸检测</span>
+              <span :style="{ color: st.models.yunet.ready ? '#6ee7c2' : '#ffcf8a' }">{{ st.models.yunet.ready ? '就绪' : '未下载' }}</span></div>
+            <div class="ai-model-row"><span>SFace · 特征识别</span>
+              <span :style="{ color: st.models.sface.ready ? '#6ee7c2' : '#ffcf8a' }">{{ st.models.sface.ready ? '就绪' : '未下载' }}</span></div>
+            <div class="ai-model-row"><span>OpenCV 推理引擎</span>
+              <span :style="{ color: st.opencv ? '#6ee7c2' : '#ff9aab' }">{{ st.opencv ? '已安装' : '未安装' }}</span></div>
+            <div class="ai-model-row"><span>识别阈值</span><span>{{ cfg.ai_match_threshold }}</span></div>
+            <el-button v-if="!st.ready" size="small" type="primary" :loading="st.downloading"
+                       @click="downloadModels" style="margin-top:10px">下载模型</el-button>
+          </div>
 
-    <el-dialog v-model="detailDlg.open" :title="detailDlg.person ? detailDlg.person.name : '人员详情'" width="620px">
-      <template v-if="detailDlg.person">
-        <div style="display:flex;flex-wrap:wrap;gap:10px">
-          <div v-for="s in detailDlg.samples" :key="s.id" style="width:120px">
-            <img :src="'/api/ai/snapshot?sample_id=' + s.id"
-                 style="width:120px;height:120px;object-fit:cover;border-radius:10px;background:#131a29"
-                 onerror="this.style.opacity=.2" />
-            <div style="font-size:11px;color:#8b98ad;margin-top:3px">质量 {{ s.quality }}</div>
-            <el-button size="small" type="danger" plain style="margin-top:3px" @click="delSample(s)">删除样本</el-button>
+          <div class="card">
+            <div class="card-title">识别设置</div>
+            <el-form label-width="100px" size="small" style="margin-top:4px">
+              <el-form-item label="匹配阈值">
+                <el-input-number v-model="cfg.ai_match_threshold" :min="0.2" :max="0.8" :step="0.01" />
+              </el-form-item>
+              <el-form-item label="无人进回收站">
+                <el-switch v-model="cfg.ai_recycle_empty" />
+              </el-form-item>
+              <el-form-item>
+                <el-button type="primary" size="small" @click="saveCfg">保存设置</el-button>
+              </el-form-item>
+            </el-form>
+            <div style="color:var(--text-3);font-size:12px">0.363 为 SFace 默认阈值，建议用真实录像校准</div>
           </div>
         </div>
-        <el-empty v-if="!detailDlg.samples.length" description="无样本" />
-        <div style="margin-top:12px;display:flex;gap:8px">
-          <el-button type="primary" @click="renamePerson(detailDlg.person)">确认命名</el-button>
-          <el-button @click="mergePerson(detailDlg.person)">合并到已有人员</el-button>
+      </div>
+
+      <div class="card">
+        <div class="card-title" style="display:flex;justify-content:space-between;align-items:center">
+          <span>识别结果</span>
+          <el-select v-model="videoCat" size="small" style="width:140px" @change="loadVideos">
+            <el-option label="全部分类" value="all" />
+            <el-option v-for="(l, c) in catLabels" :key="c" :label="l" :value="c" />
+          </el-select>
         </div>
-      </template>
-    </el-dialog>
+        <div class="ai-results" v-if="videos.length">
+          <div v-for="v in videos" :key="v.rel" class="ai-result" @click="store.player.rel = v.rel; store.player.open = true">
+            <div class="im">
+              <img loading="lazy" :src="v.thumb_url" alt="" />
+              <div class="tag">
+                <span class="ai-badge" v-if="v.ai" :style="{ color: catColors[v.ai.category], borderColor: catColors[v.ai.category] + '55' }">{{ catLabels[v.ai.category] || v.ai.category }}</span>
+                <span class="ai-badge" v-else style="color:#8b98ad">未分析</span>
+              </div>
+            </div>
+            <div class="meta">
+              <div class="t" :title="v.name">{{ v.event_time || v.name }}</div>
+              <div>{{ v.event_label }}<template v-if="v.ai && v.ai.person_count"> · {{ v.ai.person_count }} 人</template> · {{ fmtDuration(v.duration) }}</div>
+            </div>
+          </div>
+        </div>
+        <el-empty v-else description="该分类暂无录像" :image-size="72" />
+      </div>
+
+      <el-dialog v-model="detailDlg.open" :title="detailDlg.person ? detailDlg.person.name : '人员详情'" width="620px">
+        <template v-if="detailDlg.person">
+          <div style="display:flex;flex-wrap:wrap;gap:10px">
+            <div v-for="s in detailDlg.samples" :key="s.id" style="width:120px">
+              <img :src="'/api/ai/snapshot?sample_id=' + s.id"
+                   style="width:120px;height:120px;object-fit:cover;border-radius:10px;background:#131a29"
+                   onerror="this.style.opacity=.2" />
+              <div style="font-size:11px;color:#8b98ad;margin-top:3px">质量 {{ s.quality }}</div>
+              <el-button size="small" type="danger" plain style="margin-top:3px" @click="delSample(s)">删除样本</el-button>
+            </div>
+          </div>
+          <el-empty v-if="!detailDlg.samples.length" description="无样本" />
+          <div style="margin-top:12px;display:flex;gap:8px">
+            <el-button type="primary" @click="renamePerson(detailDlg.person)">确认命名</el-button>
+            <el-button @click="mergePerson(detailDlg.person)">合并到已有人员</el-button>
+          </div>
+        </template>
+      </el-dialog>
+    </template>
   </div>`,
 };
 
