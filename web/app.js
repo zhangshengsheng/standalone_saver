@@ -190,14 +190,22 @@ const PlayerDialog = {
     const videoEl = ref(null);
     const speed = ref(1);
     const speeds = [0.5, 1, 1.5, 2];
+    const hint = ref('');
+    const loadError = ref('');
 
     async function load() {
       if (!store.player.rel) return;
       loading.value = true;
       item.value = null;
+      hint.value = '';
+      loadError.value = '';
       try {
         const d = await api('/api/video?rel=' + encodeURIComponent(store.player.rel));
         item.value = d;
+        if (d.needs_transcode) {
+          hint.value = '该录像为 ' + String(d.codec || 'HEVC').toUpperCase()
+            + ' 编码，正在自动转码为 H.264，首次播放可能需要几秒…';
+        }
         await nextTick();
         const v = videoEl.value;
         if (v && store.player.time) {
@@ -209,6 +217,9 @@ const PlayerDialog = {
       } finally {
         loading.value = false;
       }
+    }
+    function onVideoError() {
+      loadError.value = '视频无法播放：可能是 HEVC 编码、文件损坏或服务器缺少 ffmpeg。请安装 ffmpeg 后重试，或下载后用本地播放器观看。';
     }
     watch(() => store.player.open, (o) => { if (o) { speed.value = 1; load(); } });
     watch(() => store.player.rel, () => { if (store.player.open) load(); });
@@ -238,7 +249,8 @@ const PlayerDialog = {
         catch (e) { ElMessageBox.alert(url, '分享链接'); }
       } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败'); }
     }
-    return { store, item, loading, videoEl, speed, speeds, setSpeed, goto, del, share, fmtSize, fmtDuration };
+    return { store, item, loading, videoEl, speed, speeds, setSpeed, goto, del, share,
+             hint, loadError, onVideoError, fmtSize, fmtDuration };
   },
   template: `
   <el-dialog v-model="store.player.open" width="860px" class="player-dialog" destroy-on-close
@@ -246,8 +258,10 @@ const PlayerDialog = {
     <div v-loading="loading">
       <template v-if="item">
         <div class="player-wrap">
-          <video ref="videoEl" controls autoplay playsinline :src="item.item.media_url"></video>
+          <video ref="videoEl" controls autoplay playsinline :src="item.item.media_url" @error="onVideoError"></video>
         </div>
+        <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" style="margin-top:10px" />
+        <el-alert v-else-if="hint" :title="hint" type="info" :closable="false" style="margin-top:10px" />
         <div class="speed-row">
           <span>播放速度</span>
           <span v-for="s in speeds" :key="s" class="sp" :class="{ on: speed === s }" @click="setSpeed(s)">{{ s }}x</span>

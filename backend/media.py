@@ -6,6 +6,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import threading
 import time
 import urllib.parse
 
@@ -14,7 +15,9 @@ from .config import CONF, LOCK, runtime_load, runtime_save
 META_NAME = ".meta.json"
 THUMB_SUBDIR = ".thumbs"
 RECYCLE_DIRNAME = "recycle_bin"
+TRANSCODE_DIRNAME = ".transcode"
 VIDEO_EXTS = (".mp4", ".ts")
+TRANSCODE_LOCK = threading.Lock()
 
 EVENT_LABELS = {
     "doorbell": "门铃呼叫", "ring": "门铃呼叫", "door_bell": "门铃呼叫",
@@ -65,6 +68,124 @@ def probe_duration(path):
     except Exception:
         pass
     return None
+
+
+class PlaybackError(Exception):
+    """录像无法在浏览器直接播放且转码失败。"""
+
+
+def probe_codec(path):
+    """探测视频编码（h264 / hevc / ...）；失败返回 None。"""
+    ff = shutil.which("ffprobe")
+    if not ff:
+        return None
+    try:
+        r = subprocess.run([ff, "-v", "error", "-select_streams", "v:0",
+                            "-show_entries", "stream=codec_name",
+                            "-of", "default=nw=1:nk=1", path],
+                           capture_output=True, text=True, timeout=25)
+        if r.returncode == 0:
+            return (r.stdout or "").strip().lower() or None
+    except Exception:
+        pass
+    return None
+
+
+def transcode_cache_path(rel):
+    """转码产物放在隐藏目录，避免被录像列表当成重复录像。"""
+    name = rel.replace("\\", "/").replace("/", "__")
+    return os.path.join(CONF["save_dir"], TRANSCODE_DIRNAME, name)
+
+
+def drop_transcode_cache(rel):
+    try:
+        p = transcode_cache_path(rel)
+        if os.path.isfile(p):
+            os.remove(p)
+    except Exception:
+        pass
+
+
+def ensure_web_playable(rel):
+    """确保浏览器可播放：H.264 直接返回原文件，否则按需转码为 H.264 缓存。
+
+    返回 (可播放文件路径, 是否使用了转码产物)；失败抛 PlaybackError。
+    """
+    rel = rel.replace("\\", "/")
+    src = safe_join(rel)
+    # 权限位 0000 的源文件任何进程都读不了，先归一为 644
+    try:
+        if not os.access(src, os.R_OK):
+            os.chmod(src, 0o644)
+    except OSError:
+        pass
+
+    codec = probe_codec(src)
+    if codec in (None, "h264"):
+        return src, False
+
+    cache = transcode_cache_path(rel)
+    try:
+        if (os.path.isfile(cache) and os.path.getsize(cache) > 0
+                and os.path.getmtime(cache) >= os.path.getmtime(src)):
+            return cache, True
+    except OSError:
+        pass
+
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        raise PlaybackError("该录像为 " + (codec or "非 H.264").upper() +
+                            " 编码，浏览器无法直接播放；服务器未安装 ffmpeg，无法自动转码")
+
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
+    tmp = cache + "." + str(int(time.time() * 1000)) + ".part.mp4"
+    cmd = [
+        ff, "-y", "-i", src,
+        "-c:v", "libx264", "-preset", "fast", "-crf", "23",
+        "-r", "20",                    # 固定帧率，避免浮动帧率导致解析失败
+        "-pix_fmt", "yuv420p",         # 浏览器硬解唯一可靠格式
+        "-c:a", "aac", "-b:a", "64k", "-ac", "1",
+        "-movflags", "+faststart",     # moov 前置，支持边下边播
+        tmp,
+    ]
+    with TRANSCODE_LOCK:
+        # 双重检查：并发请求时可能已被其它线程转好
+        try:
+            if (os.path.isfile(cache) and os.path.getsize(cache) > 0
+                    and os.path.getmtime(cache) >= os.path.getmtime(src)):
+                return cache, True
+        except OSError:
+            pass
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=300)
+        except subprocess.TimeoutExpired:
+            _safe_remove(tmp)
+            raise PlaybackError("录像转码超时，请稍后重试")
+        except Exception as e:
+            _safe_remove(tmp)
+            raise PlaybackError("录像转码失败: " + str(e)[:160])
+        if r.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+            tail = "\n".join((r.stderr or "").strip().splitlines()[-3:])
+            _safe_remove(tmp)
+            raise PlaybackError("录像转码失败: " + (tail or ("ffmpeg 退出码 %s" % r.returncode)))
+        if probe_codec(tmp) != "h264":
+            _safe_remove(tmp)
+            raise PlaybackError("录像转码输出异常，未能生成 H.264 文件")
+        try:
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, cache)
+        except OSError as e:
+            _safe_remove(tmp)
+            raise PlaybackError("转码缓存写入失败: " + str(e)[:160])
+    return cache, True
+
+
+def _safe_remove(path):
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        pass
 
 
 def event_label(raw):
@@ -349,6 +470,7 @@ def move_to_recycle(rel_path):
             os.remove(tf)
     except Exception:
         pass
+    drop_transcode_cache(rel_path)
     items = recycle_load()
     rel_norm = rel_path.replace("\\", "/")
     items.append({"id": bin_name, "orig": rel_norm,

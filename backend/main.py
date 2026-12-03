@@ -216,7 +216,9 @@ def video_detail(rel: str):
     idx = next((i for i, x in enumerate(items) if x["rel"] == rel), None)
     prev = items[idx + 1]["rel"] if idx is not None and idx + 1 < len(items) else None
     nxt = items[idx - 1]["rel"] if idx is not None and idx > 0 else None
-    return {"item": item, "prev": prev, "next": nxt}
+    codec = media.probe_codec(media.safe_join(rel))
+    return {"item": item, "prev": prev, "next": nxt, "codec": codec,
+            "needs_transcode": bool(codec and codec != "h264")}
 
 
 @app.get("/api/events", dependencies=[Depends(authed)])
@@ -307,6 +309,10 @@ def media_file(rel: str, request: Request):
         raise HTTPException(400, "非法路径")
     if not os.path.isfile(p):
         raise HTTPException(404, "文件不存在")
+    try:
+        p, _transcoded = media.ensure_web_playable(urllib.parse.unquote(rel))
+    except media.PlaybackError as e:
+        raise HTTPException(415, str(e))
     ext = os.path.splitext(p)[1].lower()
     ctype = {".mp4": "video/mp4", ".ts": "video/mp2t"}.get(ext, "application/octet-stream")
     return FileResponse(p, media_type=ctype)
@@ -362,6 +368,10 @@ def share_media(token: str):
     p = media.safe_join(item["rel"])
     if not os.path.isfile(p):
         raise HTTPException(404, "文件不存在")
+    try:
+        p, _transcoded = media.ensure_web_playable(item["rel"])
+    except media.PlaybackError as e:
+        raise HTTPException(415, str(e))
     ext = os.path.splitext(p)[1].lower()
     ctype = {".mp4": "video/mp4", ".ts": "video/mp2t"}.get(ext, "application/octet-stream")
     return FileResponse(p, media_type=ctype)
