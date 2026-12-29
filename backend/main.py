@@ -16,7 +16,7 @@ from starlette.background import BackgroundTask
 from . import ai as aimod, auth, cloud as cloudsvc, media
 from .config import APP_DIR, CONF, conf_update, ensure_dirs
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 WEB_DIR = os.path.join(APP_DIR, "web")
 
 app = FastAPI(title="智能锁视频监控中心", version=APP_VERSION, docs_url="/api/docs")
@@ -187,6 +187,7 @@ def dashboard():
             "mi_logged_in": cloudsvc.is_logged_in(),
             "nas_connected": storage["connected"],
             "ffmpeg": bool(__import__("shutil").which("ffmpeg")),
+            "encoder": media.pick_encoder(),
         },
         "tasks": cloudsvc.tasks_snapshot(),
     }
@@ -221,8 +222,9 @@ def video_detail(rel: str):
     prev = items[idx + 1]["rel"] if idx is not None and idx + 1 < len(items) else None
     nxt = items[idx - 1]["rel"] if idx is not None and idx > 0 else None
     codec = media.probe_codec(media.safe_join(rel))
+    need = media.needs_transcode(media.safe_join(rel))
     return {"item": item, "prev": prev, "next": nxt, "codec": codec,
-            "needs_transcode": bool(codec and codec != "h264")}
+            "needs_transcode": need, "playable": not need}
 
 
 @app.get("/api/events", dependencies=[Depends(authed)])
@@ -262,6 +264,31 @@ def videos_scan_corrupt():
         raise HTTPException(400, "需要先登录小米账号（损坏录像会尝试重新下载）")
     cloudsvc.run_task("损坏录像扫描修复", cloudsvc.scan_and_fix_corrupt)
     return {"ok": True, "message": "扫描任务已开始，进度见消息通知"}
+
+
+@app.post("/api/videos/transcode-all", dependencies=[Depends(authed)])
+def videos_transcode_all():
+    """把历史非 H.264 录像批量转为浏览器可直接播放的格式（后台任务）。"""
+    cloudsvc.run_task("批量转码为可播格式", media.batch_transcode_pending)
+    return {"ok": True, "message": "批量转码任务已开始，进度见消息通知"}
+
+
+@app.post("/api/videos/transcode", dependencies=[Depends(authed)])
+def video_transcode(payload: dict = Body(...)):
+    """对单条录像手动发起转码（后台任务）。"""
+    rel = str(payload.get("rel") or "").replace("\\", "/")
+    if not media.find_saved(rel):
+        raise HTTPException(404, "录像不存在")
+    force = bool(payload.get("force"))
+
+    def job():
+        r = media.transcode_saved_video(rel, force=force)
+        msg = {"converted": "已转为浏览器可直接播放的 H.264 MP4",
+               "skipped": "已是可播格式，无需转换"}.get(r["status"], r.get("reason", "转码失败"))
+        media.notify("info" if r["status"] != "failed" else "warning", "录像转码", f"{rel}: {msg}")
+
+    cloudsvc.run_task("转码 " + os.path.basename(rel), job)
+    return {"ok": True, "message": "转码任务已开始"}
 
 
 @app.post("/api/videos/share", dependencies=[Depends(authed)])
@@ -757,14 +784,17 @@ def logs():
 @app.get("/api/settings", dependencies=[Depends(authed)])
 def settings_get():
     safe = {k: v for k, v in CONF.items() if k not in ("web_password", "mi_client_id")}
-    return {"config": safe, "mi": cloudsvc.mi_status(), "login_state": cloudsvc.login_state()}
+    return {"config": safe, "mi": cloudsvc.mi_status(), "login_state": cloudsvc.login_state(),
+            "version": APP_VERSION, "encoder": media.pick_encoder(),
+            "transcode": media.transcode_stats()}
 
 
 @app.post("/api/settings", dependencies=[Depends(authed)])
 def settings_set(payload: dict = Body(...)):
     allowed = ("system_name", "did", "model", "save_dir", "nas_label",
                "backfill_days", "notify_web", "notify_desktop", "notify_webhook",
-               "battery_warn_enabled", "battery_warn_threshold")
+               "battery_warn_enabled", "battery_warn_threshold", "auto_transcode",
+               "transcode_mode")
     update = {k: payload[k] for k in allowed if k in payload}
     if "save_dir" in update and update["save_dir"]:
         os.makedirs(update["save_dir"], exist_ok=True)

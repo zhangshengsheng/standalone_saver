@@ -9,9 +9,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg tzdata \
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
+# AI 识别模型随镜像内置，运行时无需再从 GitHub 下载
+COPY models/ /app/models/
+
 COPY . /app
 
-ENV WB_DATA_DIR=/data
+ENV WB_DATA_DIR=/data \
+    WB_BUILTIN_MODEL_DIR=/app/models
 EXPOSE 8806
 
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8806"]

@@ -41,6 +41,9 @@ DEFAULT_CONF = {
     # 低电量提醒
     "battery_warn_enabled": True,
     "battery_warn_threshold": 20,
+    # 媒体转码：新录像保存后自动转为浏览器可直接播放的 H.264 MP4
+    "auto_transcode": True,
+    "transcode_mode": "auto",  # auto=优先 GPU 硬件加速；software=强制 libx264
     # AI 识别
     "ai_match_threshold": 0.363,
     "ai_recycle_empty": False,

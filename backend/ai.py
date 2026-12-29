@@ -23,20 +23,55 @@ import numpy as np
 from .config import APP_DIR, CONF, DATA_DIR, LOCK, runtime_save
 
 DB_FILE = os.path.join(DATA_DIR, "ai.db")
-MODEL_DIR = os.environ.get("WB_MODEL_DIR") or os.path.join(DATA_DIR, "models")
+DATA_MODEL_DIR = os.path.join(DATA_DIR, "models")
+BUILTIN_MODEL_DIR = os.environ.get("WB_BUILTIN_MODEL_DIR") or os.path.join(APP_DIR, "models")
 
+# 优先使用随代码/镜像内置的模型；内置不完整时才回退到数据目录并按需下载
 MODELS = {
     "yunet": {
         "file": "face_detection_yunet_2023mar.onnx",
         "url": "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+        "urls": [
+            "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+            "https://raw.githubusercontent.com/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+            "https://ghfast.top/https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+        ],
+        "sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
         "min_size": 100_000,
     },
     "sface": {
         "file": "face_recognition_sface_2021dec.onnx",
         "url": "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
+        "urls": [
+            "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
+            "https://raw.githubusercontent.com/opencv/opencv_zoo/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
+            "https://ghfast.top/https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
+        ],
+        "sha256": "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
         "min_size": 1_000_000,
     },
 }
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _model_ok(d, m):
+    p = os.path.join(d, m["file"])
+    if not (os.path.isfile(p) and os.path.getsize(p) >= m["min_size"]):
+        return False
+    return not m.get("sha256") or _sha256(p) == m["sha256"]
+
+
+BUILTIN_READY = all(_model_ok(BUILTIN_MODEL_DIR, m) for m in MODELS.values())
+MODEL_DIR = os.environ.get("WB_MODEL_DIR") or (
+    BUILTIN_MODEL_DIR if BUILTIN_READY else DATA_MODEL_DIR)
+
 
 _MATCH_THR_DEFAULT = 0.363   # SFace 余弦相似度官方默认阈值
 MAX_FRAMES = 30
@@ -134,12 +169,13 @@ def models_status():
     items = {}
     for key, m in MODELS.items():
         p = os.path.join(MODEL_DIR, m["file"])
-        ok = os.path.isfile(p) and os.path.getsize(p) >= m["min_size"]
+        ok = _model_ok(MODEL_DIR, m)
         items[key] = {"file": m["file"], "ready": ok,
                       "size": os.path.getsize(p) if os.path.isfile(p) else 0}
     return {"models": items, "ready": all(x["ready"] for x in items.values()),
             "downloading": _state["downloading"], "error": _state["error"],
-            "model_dir": MODEL_DIR, "opencv": _opencv_ready()}
+            "model_dir": MODEL_DIR, "builtin": BUILTIN_READY and MODEL_DIR == BUILTIN_MODEL_DIR,
+            "opencv": _opencv_ready()}
 
 
 def _opencv_ready():
@@ -151,51 +187,72 @@ def _opencv_ready():
 
 
 def download_models():
-    """下载缺失模型（阻塞，含校验与重试）。"""
+    """下载缺失模型（阻塞，含 SHA-256 校验、多源与重试）；镜像内置时直接返回。"""
     if _state["downloading"]:
         return {"ok": False, "message": "下载进行中"}
     if not _opencv_ready():
         return {"ok": False, "message": "未安装 opencv-python-headless"}
+    if all(_model_ok(MODEL_DIR, m) for m in MODELS.values()):
+        _state["done_at"] = int(time.time())
+        return {"ok": True, "message": "镜像已内置识别模型，无需下载"
+                if MODEL_DIR == BUILTIN_MODEL_DIR else "模型已就绪"}
     os.makedirs(MODEL_DIR, exist_ok=True)
     _state.update(downloading=True, error="")
     try:
         import urllib.request
         for key, m in MODELS.items():
-            p = os.path.join(MODEL_DIR, m["file"])
-            if os.path.isfile(p) and os.path.getsize(p) >= m["min_size"]:
+            if _model_ok(MODEL_DIR, m):
                 continue
+            p = os.path.join(MODEL_DIR, m["file"])
+            tmp = p + ".part"
             last_err = ""
-            for attempt in range(3):
-                try:
-                    tmp = p + ".part"
-                    urllib.request.urlretrieve(m["url"], tmp)
-                    if os.path.getsize(tmp) < m["min_size"]:
-                        raise IOError("文件不完整")
-                    os.replace(tmp, p)
-                    last_err = ""
+            urls = m.get("urls") or [m["url"]]
+            for url in urls:
+                for attempt in range(2):
+                    try:
+                        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+                            shutil.copyfileobj(r, f)
+                        if os.path.getsize(tmp) < m["min_size"]:
+                            raise IOError("文件不完整")
+                        if m.get("sha256") and _sha256(tmp) != m["sha256"]:
+                            raise IOError("校验和不匹配")
+                        os.replace(tmp, p)
+                        last_err = ""
+                        break
+                    except Exception as e:
+                        last_err = f"{type(e).__name__}: {str(e)[:120]}"
+                        _safe_unlink(tmp)
+                        if not last_err.startswith("URLError") and attempt == 0:
+                            time.sleep(1)
+                if not last_err:
                     break
-                except Exception as e:
-                    last_err = f"{type(e).__name__}: {str(e)[:120]}"
-                    time.sleep(2 * (attempt + 1))
             if last_err:
                 _state["error"] = f"{m['file']} 下载失败: {last_err}"
                 return {"ok": False, "message": _state["error"]}
         _state["done_at"] = int(time.time())
-        # 记录 manifest（版本/校验和）
-        manifest = {}
-        for key, m in MODELS.items():
-            p = os.path.join(MODEL_DIR, m["file"])
-            h = hashlib.sha256()
-            with open(p, "rb") as f:
-                for chunk in iter(lambda: f.read(1 << 20), b""):
-                    h.update(chunk)
-            manifest[m["file"]] = {"sha256": h.hexdigest(), "size": os.path.getsize(p),
-                                   "downloaded_at": int(time.time())}
-        json.dump(manifest, open(os.path.join(MODEL_DIR, "manifest.json"), "w",
-                                 encoding="utf-8"), indent=1)
+        # 记录 manifest（版本/校验和）；内置只读目录忽略写入失败
+        try:
+            manifest = {}
+            for key, m in MODELS.items():
+                p = os.path.join(MODEL_DIR, m["file"])
+                manifest[m["file"]] = {"sha256": _sha256(p), "size": os.path.getsize(p),
+                                       "downloaded_at": int(time.time())}
+            with open(os.path.join(MODEL_DIR, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(manifest, f, indent=1)
+        except OSError:
+            pass
         return {"ok": True, "message": "模型已就绪"}
     finally:
         _state["downloading"] = False
+
+
+def _safe_unlink(path):
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        pass
 
 
 def _detectors():

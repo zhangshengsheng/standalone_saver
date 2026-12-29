@@ -204,7 +204,7 @@ const PlayerDialog = {
         item.value = d;
         if (d.needs_transcode) {
           hint.value = '该录像为 ' + String(d.codec || 'HEVC').toUpperCase()
-            + ' 编码，正在自动转码为 H.264，首次播放可能需要几秒…';
+            + ' 编码，正在按需转码为 H.264，首次播放可能需要几秒（新录像已在保存后自动转码）…';
         }
         await nextTick();
         const v = videoEl.value;
@@ -249,7 +249,14 @@ const PlayerDialog = {
         catch (e) { ElMessageBox.alert(url, '分享链接'); }
       } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败'); }
     }
-    return { store, item, loading, videoEl, speed, speeds, setSpeed, goto, del, share,
+    async function transcodeOne() {
+      try {
+        await api('/api/videos/transcode', { method: 'POST', body: { rel: item.value.item.rel } });
+        ElMessage.success('转码任务已开始，完成后该录像可直接播放');
+        bump();
+      } catch (e) { ElMessage.error(e.message || '操作失败'); }
+    }
+    return { store, item, loading, videoEl, speed, speeds, setSpeed, goto, del, share, transcodeOne,
              hint, loadError, onVideoError, fmtSize, fmtDuration };
   },
   template: `
@@ -281,6 +288,7 @@ const PlayerDialog = {
       </template>
     </div>
     <template #footer>
+      <el-button v-if="item && item.needs_transcode" @click="transcodeOne">转为可播格式</el-button>
       <el-button v-if="item" @click="share"><el-icon><Share /></el-icon>分享</el-button>
       <el-button v-if="item" @click="del" type="danger" plain><el-icon><Delete /></el-icon>删除</el-button>
       <el-button v-if="item" type="primary" tag="a" :href="item.item.download_url"><el-icon><Download /></el-icon>下载录像</el-button>
@@ -1304,7 +1312,8 @@ const SettingsView = {
   setup() {
     const cfg = reactive({ system_name: '', save_dir: '', nas_label: '', backfill_days: 3,
                            notify_web: true, notify_desktop: false, notify_webhook: '',
-                           battery_warn_enabled: true, battery_warn_threshold: 20 });
+                           battery_warn_enabled: true, battery_warn_threshold: 20,
+                           auto_transcode: true, transcode_mode: 'auto' });
     const info = ref(null);
     const mi = ref(null);
     const saving = ref(false);
@@ -1312,7 +1321,9 @@ const SettingsView = {
     async function load() {
       try {
         const d = await api('/api/settings');
-        Object.assign(cfg, d.config); info.value = d.config; mi.value = d.mi;
+        Object.assign(cfg, d.config);
+        info.value = { ...d.config, version: d.version, encoder: d.encoder, transcode: d.transcode };
+        mi.value = d.mi;
       } catch (e) { ElMessage.error(e.message); }
     }
     async function save() {
@@ -1332,6 +1343,20 @@ const SettingsView = {
       } catch (e) { ElMessage.error(e.message); }
     }
     const scanning = ref(false);
+    const transcoding = ref(false);
+    async function transcodeAll() {
+      try {
+        await ElMessageBox.confirm(
+          '将把所有非 H.264 录像后台转为浏览器可直接播放的 MP4（原子替换原文件）。继续吗？',
+          '批量转码历史录像', { type: 'info' });
+      } catch (e) { return; }
+      transcoding.value = true;
+      try {
+        const r = await api('/api/videos/transcode-all', { method: 'POST' });
+        ElMessage.success(r.message || '批量转码任务已开始');
+      } catch (e) { ElMessage.error(e.message); }
+      finally { transcoding.value = false; }
+    }
     async function scanCorrupt() {
       try {
         await ElMessageBox.confirm(
@@ -1346,7 +1371,8 @@ const SettingsView = {
       finally { scanning.value = false; }
     }
     onMounted(load);
-    return { cfg, info, mi, saving, pw, save, changePw, store, scanning, scanCorrupt };
+    return { cfg, info, mi, saving, pw, save, changePw, store, scanning, scanCorrupt,
+             transcoding, transcodeAll };
   },
   template: `
   <div>
@@ -1398,6 +1424,37 @@ const SettingsView = {
         </div>
 
         <div class="panel panel-pad">
+          <div class="panel-title"><span class="bar"></span>转码设置</div>
+          <el-form label-position="top">
+            <el-form-item label="新录像保存后自动转码">
+              <el-switch v-model="cfg.auto_transcode" active-text="开启" inactive-text="关闭" />
+              <div style="color:#9aa8c0;font-size:12px;line-height:1.5">
+                开启后新录像在后台转为 H.264 MP4 并替换原文件，打开即播；关闭则保持原始文件，仅播放时按需转码。
+              </div>
+            </el-form-item>
+            <el-form-item label="编码方式">
+              <el-radio-group v-model="cfg.transcode_mode">
+                <el-radio-button value="auto">自动（优先 GPU 加速）</el-radio-button>
+                <el-radio-button value="software">软件编码（libx264）</el-radio-button>
+              </el-radio-group>
+              <div style="color:#9aa8c0;font-size:12px;margin-top:4px">
+                当前生效：<b>{{ info && info.encoder || '—' }}</b>（支持 NVIDIA NVENC / Intel QSV）
+              </div>
+            </el-form-item>
+            <el-form-item label="历史录像转换">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <el-button :loading="transcoding" @click="transcodeAll">转码全部历史录像</el-button>
+                <span style="color:#9aa8c0;font-size:12px">
+                  共 {{ info && info.transcode ? info.transcode.total : 0 }} 条，其中
+                  <b>{{ info && info.transcode ? info.transcode.pending : 0 }}</b> 条需转换（已是 H.264 的会自动跳过）
+                </span>
+              </div>
+            </el-form-item>
+            <el-button type="primary" :loading="saving" @click="save">保存转码设置</el-button>
+          </el-form>
+        </div>
+
+        <div class="panel panel-pad">
           <div class="panel-title"><span class="bar"></span>数据维护</div>
           <div style="display:flex;align-items:center;gap:12px">
             <el-button :loading="scanning" @click="scanCorrupt">扫描修复损坏录像</el-button>
@@ -1409,6 +1466,7 @@ const SettingsView = {
           <div class="panel-title"><span class="bar"></span>系统信息</div>
           <div class="kv-list" v-if="info">
             <div class="row"><span class="k">系统版本</span><span class="v">{{ info.version || store.version }}</span></div>
+            <div class="row"><span class="k">转码编码器</span><span class="v">{{ info.encoder || '—' }}</span></div>
             <div class="row"><span class="k">指纹设备</span><span class="v">{{ info.did || '未绑定' }}</span></div>
             <div class="row"><span class="k">设备型号</span><span class="v">{{ info.model || '未设置' }}</span></div>
             <div class="row"><span class="k">小米账号</span><span class="v">{{ mi && mi.logged_in ? mi.username + '（已登录）' : '未登录' }}</span></div>
@@ -1703,9 +1761,9 @@ const AiView = {
             <div v-if="st.queue" class="hero-queue">⏳ 分析队列剩余 {{ st.queue }} 条，完成后自动刷新</div>
           </div>
           <div class="hero-side">
-            <div class="ai-chip" :class="st.ready ? 'ok' : 'warn'" :title="st.ready ? '模型已就绪' : '点击下载识别模型'"
+            <div class="ai-chip" :class="st.ready ? 'ok' : 'warn'" :title="st.ready ? (st.builtin ? '镜像内置模型，无需下载' : '模型已就绪') : '点击下载识别模型'"
                  @click="!st.ready && downloadModels()">
-              <el-icon><MagicStick /></el-icon>{{ st.ready ? '识别引擎就绪' : (st.downloading ? '模型下载中…' : '模型未就绪 · 点击下载') }}
+              <el-icon><MagicStick /></el-icon>{{ st.ready ? (st.builtin ? '识别引擎就绪 · 镜像内置' : '识别引擎就绪') : (st.downloading ? '模型下载中…' : '模型未就绪 · 点击下载') }}
             </div>
             <div class="ai-chip" :class="st.opencv ? 'ok' : 'err'">
               <el-icon><Cpu /></el-icon>OpenCV 推理引擎{{ st.opencv ? ' · 已安装' : ' · 未安装' }}
@@ -1866,9 +1924,9 @@ const AiView = {
         <div class="card" style="max-width:760px">
           <div class="card-title">识别引擎与设置</div>
           <div class="ai-model-row"><span>YuNet · 人脸检测</span>
-            <span :style="{ color: st.models.yunet.ready ? '#6ee7c2' : '#ffcf8a' }">{{ st.models.yunet.ready ? '就绪' : '未下载' }}</span></div>
+            <span :style="{ color: st.models.yunet.ready ? '#6ee7c2' : '#ffcf8a' }">{{ st.models.yunet.ready ? (st.builtin ? '镜像内置' : '就绪') : '未下载' }}</span></div>
           <div class="ai-model-row"><span>SFace · 特征识别</span>
-            <span :style="{ color: st.models.sface.ready ? '#6ee7c2' : '#ffcf8a' }">{{ st.models.sface.ready ? '就绪' : '未下载' }}</span></div>
+            <span :style="{ color: st.models.sface.ready ? '#6ee7c2' : '#ffcf8a' }">{{ st.models.sface.ready ? (st.builtin ? '镜像内置' : '就绪') : '未下载' }}</span></div>
           <div class="ai-model-row"><span>OpenCV 推理引擎</span>
             <span :style="{ color: st.opencv ? '#6ee7c2' : '#ff9aab' }">{{ st.opencv ? '已安装' : '未安装' }}</span></div>
           <div v-if="!st.ready" style="margin:8px 0 4px">

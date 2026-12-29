@@ -8,7 +8,8 @@ shares.json
 op_log.json
 verify_diag.json
 ai.db
-models/
+models/*.part
+models/manifest.json
 
 # ===== 录像与运行产物 =====
 lock_videos/

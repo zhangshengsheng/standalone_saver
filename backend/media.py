@@ -74,21 +74,147 @@ class PlaybackError(Exception):
     """录像无法在浏览器直接播放且转码失败。"""
 
 
-def probe_codec(path):
-    """探测视频编码（h264 / hevc / ...）；失败返回 None。"""
+def probe_stream(path):
+    """一次探测视频编码、像素格式与容器格式；失败返回 (None, None, None)。"""
     ff = shutil.which("ffprobe")
     if not ff:
-        return None
+        return None, None, None
     try:
         r = subprocess.run([ff, "-v", "error", "-select_streams", "v:0",
-                            "-show_entries", "stream=codec_name",
-                            "-of", "default=nw=1:nk=1", path],
+                            "-show_entries", "stream=codec_name,pix_fmt:format=format_name",
+                            "-of", "json", path],
                            capture_output=True, text=True, timeout=25)
-        if r.returncode == 0:
-            return (r.stdout or "").strip().lower() or None
+        if r.returncode != 0:
+            return None, None, None
+        d = json.loads(r.stdout or "{}")
+        s = (d.get("streams") or [{}])[0]
+        return (str(s.get("codec_name") or "").lower() or None,
+                str(s.get("pix_fmt") or "").lower() or None,
+                (d.get("format") or {}).get("format_name") or None)
     except Exception:
-        pass
-    return None
+        return None, None, None
+
+
+def probe_codec(path):
+    """探测视频编码（h264 / hevc / ...）；失败返回 None。"""
+    return probe_stream(path)[0]
+
+
+def browser_playable(path, info=None):
+    """浏览器 <video> 能否直接播放：H.264 + 8bit 4:2:0 + MP4 容器。"""
+    codec, pix_fmt, fmt = info if info is not None else probe_stream(path)
+    if os.path.splitext(path)[1].lower() != ".mp4" or codec != "h264":
+        return False
+    if pix_fmt and pix_fmt not in ("yuv420p", "yuvj420p"):
+        return False
+    if fmt and "mp4" not in str(fmt).split(","):
+        return False
+    return True
+
+
+def needs_transcode(rel_or_path):
+    """该录像是否需要转换后才能被浏览器播放。"""
+    p = rel_or_path if os.path.isabs(rel_or_path) else safe_join(rel_or_path)
+    return not browser_playable(p)
+
+
+_HW_ENCODER = None          # 缓存探测到的编码器名
+_HW_BLACKLIST = set()       # 实测不可用的硬件编码器，避免反复踩坑
+
+
+def _hw_encoder_candidates():
+    """按优先级列出可用的 H.264 硬件编码器及其参数。"""
+    return (
+        ("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23"]),   # NVIDIA GPU
+        ("h264_qsv", ["-c:v", "h264_qsv", "-global_quality", "23"]),            # Intel 核显 / Arc
+        ("h264_videotoolbox", ["-c:v", "h264_videotoolbox", "-q:v", "60"]),     # macOS
+    )
+
+
+def _encoder_args(name):
+    for k, args in (("libx264", ["-c:v", "libx264", "-preset", "fast", "-crf", "23"]),) + _hw_encoder_candidates():
+        if k == name:
+            return args
+    return ["-c:v", "libx264", "-preset", "fast", "-crf", "23"]
+
+
+def pick_encoder(refresh=False):
+    """探测可用的 H.264 编码器：有 GPU 用硬件加速，否则回退 libx264。
+
+    不仅看 ffmpeg -encoders 是否编译支持，还会用极短测试片实测驱动是否真的可用。
+    """
+    global _HW_ENCODER
+    if CONF.get("transcode_mode") == "software":
+        return "libx264"
+    if _HW_ENCODER is not None and not refresh:
+        return _HW_ENCODER
+    ff = shutil.which("ffmpeg")
+    if ff:
+        try:
+            encs = subprocess.run([ff, "-hide_banner", "-encoders"],
+                                  capture_output=True, text=True, timeout=15).stdout or ""
+            for name, args in _hw_encoder_candidates():
+                if name in _HW_BLACKLIST or name not in encs:
+                    continue
+                try:
+                    r = subprocess.run(
+                        [ff, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                         "-i", "testsrc2=size=320x240:rate=10:duration=0.3",
+                         *args, "-pix_fmt", "yuv420p", "-f", "null", "-"],
+                        capture_output=True, timeout=20)
+                    if r.returncode == 0:
+                        _HW_ENCODER = name
+                        return name
+                    _HW_BLACKLIST.add(name)
+                except Exception:
+                    _HW_BLACKLIST.add(name)
+        except Exception:
+            pass
+    _HW_ENCODER = "libx264"
+    return "libx264"
+
+
+def _ffmpeg_transcode_cmd(src, dst, encoder=None):
+    return [
+        shutil.which("ffmpeg"), "-y",
+        "-err_detect", "ignore_err",   # 容忍损坏的 NAL 单元，尽力解出可用画面
+        "-fflags", "+genpts",
+        "-i", src,
+        *_encoder_args(encoder or pick_encoder()),
+        "-r", "20",                    # 固定帧率，避免浮动帧率导致解析失败
+        "-pix_fmt", "yuv420p",         # 浏览器硬解唯一可靠格式
+        "-c:a", "aac", "-b:a", "64k", "-ac", "1",
+        "-movflags", "+faststart",     # moov 前置，支持边下边播
+        dst,
+    ]
+
+
+def _run_transcode(src, dst, timeout=600):
+    """转码并自动回退：硬件编码中途失败时改用 libx264 重跑一次。"""
+    enc = pick_encoder()
+    r = subprocess.run(_ffmpeg_transcode_cmd(src, dst, enc),
+                       capture_output=True, text=True, errors="replace", timeout=timeout)
+    bad = (r.returncode != 0 or not os.path.isfile(dst) or os.path.getsize(dst) < 4096)
+    if bad and enc != "libx264":
+        _HW_BLACKLIST.add(enc)
+        pick_encoder(refresh=True)
+        _safe_remove(dst)
+        r = subprocess.run(_ffmpeg_transcode_cmd(src, dst, "libx264"),
+                           capture_output=True, text=True, errors="replace", timeout=timeout)
+    return r
+
+
+def _decode_ok(path):
+    """完整解码校验，避免把转坏的文件替换掉源文件。"""
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        return True
+    try:
+        r = subprocess.run([ff, "-v", "error", "-i", path, "-f", "null", "-"],
+                           capture_output=True, text=True, errors="replace", timeout=180)
+        return r.returncode == 0
+    except Exception:
+        return False
 
 
 def transcode_cache_path(rel):
@@ -120,8 +246,10 @@ def ensure_web_playable(rel):
     except OSError:
         pass
 
-    codec = probe_codec(src)
-    if codec in (None, "h264"):
+    codec, pix_fmt, fmt = probe_stream(src)
+    if codec is None and not shutil.which("ffprobe"):
+        return src, False  # 未装 ffprobe 时无法判定，直接交给浏览器尝试
+    if browser_playable(src, (codec, pix_fmt, fmt)):
         return src, False
 
     cache = transcode_cache_path(rel)
@@ -139,18 +267,6 @@ def ensure_web_playable(rel):
 
     os.makedirs(os.path.dirname(cache), exist_ok=True)
     tmp = cache + "." + str(int(time.time() * 1000)) + ".part.mp4"
-    cmd = [
-        ff, "-y",
-        "-err_detect", "ignore_err",   # 容忍损坏的 NAL 单元，尽力解出可用画面
-        "-fflags", "+genpts",
-        "-i", src,
-        "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-        "-r", "20",                    # 固定帧率，避免浮动帧率导致解析失败
-        "-pix_fmt", "yuv420p",         # 浏览器硬解唯一可靠格式
-        "-c:a", "aac", "-b:a", "64k", "-ac", "1",
-        "-movflags", "+faststart",     # moov 前置，支持边下边播
-        tmp,
-    ]
     with TRANSCODE_LOCK:
         # 双重检查：并发请求时可能已被其它线程转好
         try:
@@ -160,7 +276,7 @@ def ensure_web_playable(rel):
         except OSError:
             pass
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=300)
+            r = _run_transcode(src, tmp, timeout=300)
         except subprocess.TimeoutExpired:
             _safe_remove(tmp)
             raise PlaybackError("录像转码超时，请稍后重试")
@@ -206,6 +322,110 @@ def _auto_redownload(rel):
         cloudsvc.redownload_video(rel)
     except Exception:
         pass
+
+
+def transcode_saved_video(rel, force=False):
+    """把已保存录像转成浏览器可直接播放的 H.264 MP4，并原子替换原文件。
+
+    下载完成后后台调用，避免用户点开播放时才等待转码。
+    返回 {"status": "converted" | "skipped" | "failed", ...}。
+    """
+    rel = rel.replace("\\", "/")
+    src = safe_join(rel)
+    if not os.path.isfile(src):
+        return {"status": "failed", "reason": "文件不存在"}
+    info = probe_stream(src)
+    if not force and browser_playable(src, info):
+        # 已是可播格式：仅补时长元数据，不动文件
+        if info[0] == "h264":
+            d = probe_duration(src)
+            if d and not (meta_load().get(rel) or {}).get("duration"):
+                meta_set(rel, duration=d, codec="h264")
+        return {"status": "skipped", "reason": "已是浏览器可播格式"}
+    if not shutil.which("ffmpeg"):
+        return {"status": "failed", "reason": "未安装 ffmpeg"}
+
+    tmp = src + f".transcode_{int(time.time() * 1000)}.mp4"
+    try:
+        with TRANSCODE_LOCK:
+            # 双重检查：并发任务可能已经转好
+            if not force and browser_playable(src):
+                return {"status": "skipped", "reason": "已是浏览器可播格式"}
+            r = _run_transcode(src, tmp, timeout=600)
+            if r.returncode != 0 or os.path.getsize(tmp) < 4096 or not browser_playable(tmp):
+                tail = "\n".join((r.stderr or "").strip().splitlines()[-3:])
+                raise RuntimeError("转码输出异常: " + (tail or ("ffmpeg 退出码 %s" % r.returncode)))
+            if not _decode_ok(tmp):
+                raise RuntimeError("转码输出解码校验失败")
+            try:
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, src)
+            except OSError as e:
+                raise RuntimeError("替换原文件失败: " + str(e)[:120])
+            tmp = None  # 已被 os.replace 接管
+        drop_transcode_cache(rel)
+        d = probe_duration(src)
+        fields = {"size": os.path.getsize(src), "codec": "h264", "transcoded": True}
+        if d:
+            fields["duration"] = d
+        meta_set(rel, **fields)
+        slog("transcode", rel, True, f"已转为 H.264（{(info[0] or '未知').upper()} → h264）")
+        return {"status": "converted", "from": info[0], "size": fields["size"]}
+    except Exception as e:
+        slog("transcode", rel, False, str(e)[:160])
+        return {"status": "failed", "reason": str(e)[:160]}
+    finally:
+        if tmp:
+            _safe_remove(tmp)
+
+
+def _safe_done(rel, done_cb):
+    if done_cb:
+        try:
+            done_cb(rel)
+        except Exception:
+            pass
+
+
+def _auto_transcode_job(rel, done_cb=None):
+    try:
+        r = transcode_saved_video(rel)
+        if r["status"] == "failed":
+            notify("warning", "录像自动转码失败",
+                   f"{rel}: {r['reason']}，播放时仍会按需转码")
+    except Exception as e:
+        notify("warning", "录像自动转码异常", f"{rel}: {str(e)[:120]}")
+    _safe_done(rel, done_cb)
+
+
+def auto_transcode_async(rel, done_cb=None):
+    """下载/重下保存后异步预转码；完成后可选回调（如触发 AI 识别）。"""
+    if not CONF.get("auto_transcode", True):
+        _safe_done(rel, done_cb)
+        return
+    threading.Thread(target=_auto_transcode_job, args=(rel, done_cb), daemon=True).start()
+
+
+def batch_transcode_pending():
+    """批量把历史非 H.264 录像转为可播格式。"""
+    pending = [x["rel"] for x in list_saved() if needs_transcode(x["rel"])]
+    converted = failed = 0
+    for rel in pending:
+        r = transcode_saved_video(rel)
+        if r["status"] == "converted":
+            converted += 1
+        elif r["status"] == "failed":
+            failed += 1
+    notify("info", "批量转码完成",
+           f"共 {len(pending)} 条需要转码，成功 {converted} 条，失败 {failed} 条")
+    return {"pending": len(pending), "converted": converted, "failed": failed}
+
+
+def transcode_stats():
+    """统计待转码的历史录像数量与当前生效编码器。"""
+    items = list_saved()
+    return {"pending": sum(1 for x in items if needs_transcode(x["rel"])),
+            "total": len(items), "encoder": pick_encoder()}
 
 
 def _safe_remove(path):

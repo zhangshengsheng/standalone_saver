@@ -73,6 +73,12 @@ services:
           memory: 1024M
         reservations:
           memory: 128M
+          # 宿主机有 NVIDIA GPU 且已安装 nvidia-container-toolkit 时，
+          # 取消下面 4 行注释即可启用 h264_nvenc 硬件转码（否则自动用 libx264）：
+          # devices:
+          #   - driver: nvidia
+          #     count: 1
+          #     capabilities: [gpu]
 
     # 网络：使用独立 bridge，避免与宿主机其它服务冲突
     networks:

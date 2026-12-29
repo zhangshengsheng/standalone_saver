@@ -1,6 +1,8 @@
 """小米云接入：登录流程、设备/事件查询、录像下载、自动保存守护。"""
 import json
 import os
+import shutil
+import subprocess
 import threading
 import time
 import traceback
@@ -416,7 +418,17 @@ def cloud_events_view(days=7, limit=800):
     return out
 
 
-def download_one(event):
+def _after_download_ai(rel):
+    """新录像转码完成后，按配置自动加入 AI 识别队列。"""
+    if CONF.get("ai_auto_analyze"):
+        try:
+            from . import ai as aimod
+            aimod.enqueue(rel)
+        except Exception:
+            pass
+
+
+def download_one(event, auto_transcode=True):
     conf = CONF
     tim = event["createTime"] / 1000
     stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(tim))
@@ -462,6 +474,8 @@ def download_one(event):
     media.slog("upload", rel_final, True, "已保存到存储")
     media.notify("success", "录像已保存", f"{media.fmt_dt(tim)} 的录像已保存到存储", kind="recording")
     elog(f"已保存: {rel_final}")
+    if auto_transcode:
+        media.auto_transcode_async(rel_final, done_cb=_after_download_ai)
     return final
 
 
@@ -499,7 +513,7 @@ def redownload_video(rel):
         return False  # 文件被占用（正在播放），下次播放时再试，不计次数
     try:
         final = download_one({"fileId": file_id, "createTime": int(ts * 1000),
-                              "eventType": m.get("event_type") or ""})
+                              "eventType": m.get("event_type") or ""}, auto_transcode=False)
         if final and final != "exists" and os.path.isfile(final):
             media.drop_transcode_cache(rel)
             media.meta_set(rel, size=os.path.getsize(final),
@@ -515,7 +529,8 @@ def redownload_video(rel):
             pass
         try:
             from . import ai as aimod
-            aimod.enqueue(rel)  # 新文件重新做 AI 识别
+            # 先完成可播转码，再对新文件重新做 AI 识别，避免读到被替换的旧句柄
+            media.auto_transcode_async(rel, done_cb=lambda _r: aimod.enqueue(_r))
         except Exception:
             pass
         return True
@@ -575,7 +590,7 @@ def scan_and_fix_corrupt():
             fixed.append(rel)
             try:
                 from . import ai as aimod
-                aimod.enqueue(rel)
+                media.auto_transcode_async(rel, done_cb=lambda _r: aimod.enqueue(_r))
             except Exception:
                 pass
         else:
