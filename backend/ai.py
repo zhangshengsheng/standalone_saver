@@ -592,15 +592,28 @@ def _match_person(conn, feat):
 
 
 def _match_pending_relaxed(conn, feat, thr):
-    """低于正式阈值时，按放宽阈值（max(0.32, thr*0.92)）尝试归并到已有待确认人员，
-    避免同一人因光照/角度差异被重复建人。返回 (person_id, sim) 或 (None, sim)。"""
-    loose = max(0.32, thr * 0.92)
+    """低于正式阈值时，尝试归并到已有待确认人员。
+
+    用人员样本均值向量匹配（而非逐样本取最大值——样本一多，不相关人脸的
+    随机相似度也能碰过宽松阈值，把两个不相干的人并成一人）；阈值收紧到
+    thr*0.97，宁可多建一个待确认人员让人工确认，也不误并。
+    返回 (person_id, sim) 或 (None, sim)。
+    """
+    loose = max(0.34, thr * 0.97)
+    rows = conn.execute(
+        """SELECT p.id, s.embedding FROM persons p
+           JOIN face_samples s ON s.person_id = p.id
+           WHERE p.status='pending' AND p.merged_into IS NULL""").fetchall()
+    means = {}
+    for r in rows:
+        e = np.frombuffer(r["embedding"], dtype=np.float32)
+        if len(e):
+            means.setdefault(r["id"], []).append(e)
     best, best_sim = None, -1.0
-    for pid, emb, status in _known_embeddings(conn, include_pending=True):
-        if status != "pending":
-            continue
-        denom = np.linalg.norm(feat) * np.linalg.norm(emb)
-        sim = float(np.dot(feat, emb) / denom) if denom else -1.0
+    for pid, embs in means.items():
+        mean = np.mean(embs, axis=0)
+        denom = np.linalg.norm(feat) * np.linalg.norm(mean)
+        sim = float(np.dot(feat, mean) / denom) if denom else -1.0
         if sim > best_sim:
             best, best_sim = pid, sim
     if best is not None and best_sim >= loose:
@@ -768,6 +781,25 @@ def analyze_video(rel, progress_cb=None):
     briefs = _person_briefs(conn)
     borderline_thr = thr + 0.05   # 匹配成功但贴近阈值同样需要人工把关
 
+    # 重分析时以本次结果为准：先清掉该视频的旧关联、旧样本与未处理确认条目，
+    # 之前误并进来的脏样本（不相干视频的样本）一并清除，孤儿待确认人员回收
+    conn.execute("DELETE FROM video_person WHERE video_rel=?", (rel,))
+    for r in conn.execute(
+            "SELECT snapshot FROM face_reviews WHERE video_rel=? AND status='pending'",
+            (rel,)).fetchall():
+        _rm_review_snapshot(r["snapshot"])
+    conn.execute("DELETE FROM face_reviews WHERE video_rel=? AND status='pending'", (rel,))
+    for s in conn.execute(
+            "SELECT snapshot FROM face_samples WHERE video_rel=?", (rel,)).fetchall():
+        _rm_review_snapshot(s["snapshot"])
+    conn.execute("DELETE FROM face_samples WHERE video_rel=?", (rel,))
+    conn.execute(
+        """DELETE FROM persons WHERE status='pending' AND merged_into IS NULL
+           AND id NOT IN (SELECT DISTINCT person_id FROM face_samples)""")
+    conn.execute(
+        """DELETE FROM video_person WHERE person_id NOT IN
+           (SELECT id FROM persons WHERE merged_into IS NULL)""")
+
     clusters = []
     for feat, ts, q, box, img in unknown_feats:
         best = None
@@ -815,13 +847,6 @@ def analyze_video(rel, progress_cb=None):
                 _add_sample(conn, pid, rel, ts, img, box, q, feat, now)
                 matched[pid] = [ts, ts, sim if sim > 0 else 0.0]
 
-    # 重分析时以本次结果为准：先清掉旧关联与未处理的旧确认条目
-    conn.execute("DELETE FROM video_person WHERE video_rel=?", (rel,))
-    for r in conn.execute(
-            "SELECT snapshot FROM face_reviews WHERE video_rel=? AND status='pending'",
-            (rel,)).fetchall():
-        _rm_review_snapshot(r["snapshot"])
-    conn.execute("DELETE FROM face_reviews WHERE video_rel=? AND status='pending'", (rel,))
     new_reviews = 0
     for c in clusters:
         if not c["review"]:

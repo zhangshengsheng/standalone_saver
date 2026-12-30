@@ -17,6 +17,7 @@ GPU 输出乱码的已知 bug，https://github.com/JanitorHead/openvino-36831-re
 
 模型路径与 OpenCV 后端共用同一份 ONNX（backend.ai.MODELS），无重复文件。
 """
+import io
 import math
 import os
 import threading
@@ -67,23 +68,29 @@ def _err_tail(e, limit=900):
     return s[-limit:]
 
 
-def _compile_pair(core, yunet_src, sface_src, device):
-    """按候选配置依次编译两个模型，返回 (yunet, sface, 配置名, 尝试记录)。"""
-    tries = []
-    for name, cfg in _compile_configs():
-        try:
-            if cfg:
-                m1 = core.compile_model(yunet_src, device, cfg)
-                m2 = core.compile_model(sface_src, device, cfg)
-            else:
-                m1 = core.compile_model(yunet_src, device)
-                m2 = core.compile_model(sface_src, device)
-            tries.append(f"{name}: 成功")
-            return m1, m2, name, tries
-        except Exception as e:
-            tries.append(f"{name}: {_err_tail(e)}")
-    raise OvError("GPU 编译全部失败（" + device + "）。各配置报错："
-                  + " ◆ ".join(tries))
+def _cache_dir():
+    from .config import DATA_DIR
+    d = os.path.join(DATA_DIR, ".ov_cache")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _blob_key(model_dir, yunet_file, sface_file, device):
+    """编译缓存键：模型内容 + OpenVINO 版本 + 设备。任何一项变化都会重新编译。"""
+    import hashlib
+    h = hashlib.sha256()
+    for f in (yunet_file, sface_file):
+        p = os.path.join(model_dir, f)
+        with open(p, "rb") as fh:
+            h.update(fh.read(1 << 20))
+        h.update(str(os.path.getsize(p)).encode())
+    h.update((ov_installed()[1] or "?").encode())
+    h.update(device.encode())
+    return h.hexdigest()[:16]
+
+
+def _compile_pair_removed():
+    """编译逻辑已内联至 OvEngine.__init__（含 blob 缓存导入/导出）。"""
 
 
 def ov_installed():
@@ -132,8 +139,61 @@ class OvEngine:
         self.sface_src.reshape({self.sface_src.inputs[0].any_name:
                                 [1, 3, _FEAT_SIZE, _FEAT_SIZE]})
         t0 = time.perf_counter()
-        self.yunet_gpu, self.sface_gpu, self.compile_config, self.compile_tries = \
-            _compile_pair(core, self.yunet_src, self.sface_src, device)
+        self.compile_tries = []
+        self.from_cache = False
+        key = _blob_key(model_dir, yunet_file, sface_file, device)
+        cache_dir = _cache_dir()
+        cfgs = _compile_configs()
+        yunet_gpu = sface_gpu = None
+        chosen_cfg = None
+        for idx, (name, cfg) in enumerate(cfgs):
+            tag = os.path.join(cache_dir, f"{key}_cfg{idx}")
+            yb, sb = tag + "_yunet.blob", tag + "_sface.blob"
+            # 1) 已有编译缓存 → 直接导入，跳过 ProgramBuilder 编译（毫秒级启动）
+            if os.path.isfile(yb) and os.path.isfile(sb):
+                try:
+                    with open(yb, "rb") as f:
+                        yunet_gpu = core.import_model(f.read(), device)
+                    with open(sb, "rb") as f:
+                        sface_gpu = core.import_model(f.read(), device)
+                    chosen_cfg = f"{name}（编译缓存）"
+                    self.from_cache = True
+                    self.compile_tries.append(f"{name}: blob 缓存导入成功")
+                    break
+                except Exception as e:
+                    self.compile_tries.append(
+                        f"{name}: blob 缓存导入失败({type(e).__name__})，改现场编译")
+                    try:
+                        os.remove(yb)
+                        os.remove(sb)
+                    except OSError:
+                        pass
+            # 2) 现场编译；成功后导出 blob 供下次免编译启动
+            try:
+                if cfg:
+                    yunet_gpu = core.compile_model(self.yunet_src, device, cfg)
+                    sface_gpu = core.compile_model(self.sface_src, device, cfg)
+                else:
+                    yunet_gpu = core.compile_model(self.yunet_src, device)
+                    sface_gpu = core.compile_model(self.sface_src, device)
+                chosen_cfg = name
+                self.compile_tries.append(f"{name}: 成功")
+                for obj, path in ((yunet_gpu, yb), (sface_gpu, sb)):
+                    try:
+                        buf = io.BytesIO()
+                        obj.export_model(buf)
+                        with open(path, "wb") as f:
+                            f.write(buf.getvalue())
+                    except Exception:
+                        pass  # 导出失败不影响使用，只是下次要重编译
+                break
+            except Exception as e:
+                self.compile_tries.append(f"{name}: {_err_tail(e)}")
+        if yunet_gpu is None:
+            raise OvError("GPU 编译全部失败（" + device + "）。各配置报错："
+                          + " ◆ ".join(self.compile_tries))
+        self.yunet_gpu, self.sface_gpu = yunet_gpu, sface_gpu
+        self.compile_config = chosen_cfg
         self.compile_ms = round((time.perf_counter() - t0) * 1000, 1)
         # CPU 插件编译仅用于交叉校验（惰性）
         self._cpu_pair = None
