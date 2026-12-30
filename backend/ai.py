@@ -363,6 +363,10 @@ def db():
 
 def init_db():
     conn = db()
+    try:  # WAL 在启动时无竞争地设置一次并持久化；运行中再设可能因锁繁忙静默失败
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error:
+        pass
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS persons(
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -739,6 +743,7 @@ def _face_clarity(img, box, min_size=40):
 # ---------------- 分析管线 ----------------
 
 _MIGRATED = False
+_MIGRATE_LOCK = threading.Lock()  # 迁移单飞：避免多 worker 并发持锁重算
 
 
 def _feat_from_snapshot(det, snap):
@@ -778,6 +783,17 @@ def migrate_embeddings(det):
     global _MIGRATED
     if _MIGRATED:
         return
+    with _MIGRATE_LOCK:
+        if _MIGRATED:  # 等锁期间其他 worker 已完成
+            return
+        _migrate_embeddings_locked(det)
+
+
+def _migrate_embeddings_locked(det):
+    """实际迁移逻辑（由 migrate_embeddings 单飞调用）。
+    逐条提交：迁移含逐样本推理、耗时较长，长事务会阻塞
+    其它 worker/Web 写库导致 database is locked。"""
+    global _MIGRATED
     conn = db()
     try:
         stale_sql = """{tbl}
@@ -805,6 +821,7 @@ def migrate_embeddings(det):
                     (f.astype(np.float32).tobytes(), MODEL_TAG, r["id"]))
             else:
                 conn.execute("UPDATE face_samples SET embedding=NULL WHERE id=?", (r["id"],))
+            conn.commit()  # 逐条提交，写锁只握毫秒级
         for r in rev_stale:
             f = _feat_from_snapshot(det, r["snapshot"])
             if f is not None:
@@ -813,7 +830,7 @@ def migrate_embeddings(det):
             else:
                 _rm_review_snapshot(r["snapshot"])
                 conn.execute("DELETE FROM face_reviews WHERE id=?", (r["id"],))
-        conn.commit()
+            conn.commit()
         _MIGRATED = True
         try:
             media.notify("info", "识别模型已升级",
@@ -854,6 +871,7 @@ def analyze_video(rel, progress_cb=None):
     thr = float(_conf("ai_match_threshold", _MATCH_THR_DEFAULT))
     now = int(time.time())
     matched = {}  # pid -> [first_seen, last_seen, conf]
+    touched_pids = set()  # 匹配到的人员，循环外统一补 updated_at（循环内不持写锁）
     unknown_feats = []  # (feat, ts, quality, box, img)
     error = ""
     try:
@@ -909,8 +927,8 @@ def analyze_video(rel, progress_cb=None):
                         rec[1] = max(rec[1], ts)
                         rec[2] = max(rec[2], sim)
                         rec[3].append((feat, sim))
-                        conn.execute(
-                            "UPDATE persons SET updated_at=? WHERE id=?", (now, pid))
+                        touched_pids.add(pid)  # 循环内不写库：帧推理耗时分钟级，
+                        # 写事务握满全程会让另一个 worker 30 秒超时报锁
                     elif not is_match and ok_c:  # 模糊/过小面孔不入库，避免污染人脸库
                         unknown_feats.append((feat, ts, score * cf, frow, img))
         report("写入识别结果", 96)
@@ -1079,6 +1097,8 @@ def analyze_video(rel, progress_cb=None):
         cat = "UNCERTAIN"
     else:
         cat = "EMPTY"
+    for _pid in touched_pids:  # 循环阶段只读不写，写锁集中在收尾短事务里
+        conn.execute("UPDATE persons SET updated_at=? WHERE id=?", (now, _pid))
     conn.commit()
     _mark(rel, cat, pcount, face_hits, frames, "", duration or 0)
     if new_reviews:
