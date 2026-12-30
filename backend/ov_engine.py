@@ -18,6 +18,7 @@ GPU 输出乱码的已知 bug，https://github.com/JanitorHead/openvino-36831-re
 模型路径与 OpenCV 后端共用同一份 ONNX（backend.ai.MODELS），无重复文件。
 """
 import io
+import json
 import math
 import os
 import threading
@@ -26,7 +27,8 @@ import time
 import numpy as np
 
 _STRIDES = (8, 16, 32)
-_DET_SIZE = 640      # 静态检测输入边长（letterbox/补边后）
+_DET_SIZE = 640      # 静态检测输入首选边长（letterbox/补边后）
+_DET_SIZES = (640, 480, 320)  # 编译失败时逐级降档重试
 _FEAT_SIZE = 112     # SFace 静态输入
 _DET_IN_NAME = None  # 运行时从模型读取
 _FP16_TOL = 0.10     # GPU(fp16) 与 CPU 输出最大绝对差容忍度（乱码 bug 差异远大于此）
@@ -150,14 +152,12 @@ class OvEngine:
 
         self.yunet_src = core.read_model(os.path.join(model_dir, yunet_file))
         self.sface_src = core.read_model(os.path.join(model_dir, sface_file))
-        # 关键：reshape 成静态 shape，规避 Gen11 动态 shape 输出乱码（#36831）
-        self.yunet_src.reshape({self.yunet_src.inputs[0].any_name:
-                                [1, 3, _DET_SIZE, _DET_SIZE]})
         self.sface_src.reshape({self.sface_src.inputs[0].any_name:
                                 [1, 3, _FEAT_SIZE, _FEAT_SIZE]})
         t0 = time.perf_counter()
         self.compile_tries = []
         self.from_cache = False
+        self.det_size = _DET_SIZE
         key = _blob_key(model_dir, yunet_file, sface_file, device)
         cache_dir = _cache_dir()
         cfgs = _compile_configs()
@@ -175,7 +175,14 @@ class OvEngine:
                         sface_gpu = core.import_model(f.read(), device)
                     chosen_cfg = f"{name}（编译缓存）"
                     self.from_cache = True
-                    self.compile_tries.append(f"{name}: blob 缓存导入成功")
+                    # blob 是按某个检测尺寸编译的，导入时必须恢复同一尺寸
+                    try:
+                        with open(tag + "_meta.json", encoding="utf-8") as mf:
+                            self.det_size = int(json.load(mf).get("det_size") or _DET_SIZE)
+                    except Exception:
+                        self.det_size = _DET_SIZE  # 旧版缓存（v2.4.8 前）固定 640
+                    self.compile_tries.append(
+                        f"{name}: blob 缓存导入成功（检测输入 {self.det_size}）")
                     break
                 except Exception as e:
                     self.compile_tries.append(
@@ -185,27 +192,40 @@ class OvEngine:
                         os.remove(sb)
                     except OSError:
                         pass
-            # 2) 现场编译；成功后导出 blob 供下次免编译启动
-            try:
-                if cfg:
-                    yunet_gpu = core.compile_model(self.yunet_src, device, cfg)
-                    sface_gpu = core.compile_model(self.sface_src, device, cfg)
-                else:
-                    yunet_gpu = core.compile_model(self.yunet_src, device)
-                    sface_gpu = core.compile_model(self.sface_src, device)
-                chosen_cfg = name
-                self.compile_tries.append(f"{name}: 成功")
-                for obj, path in ((yunet_gpu, yb), (sface_gpu, sb)):
+            # 2) 现场编译；检测输入尺寸逐级降档（640→480→320）——Gen11 老 IGC
+            #    对大输入的卷积编译可能失败，小尺寸通常能过（代价是检测精度略降）。
+            #    成功后导出 blob 供下次免编译启动。
+            for det_size in _DET_SIZES:
+                self.yunet_src.reshape({self.yunet_src.inputs[0].any_name:
+                                        [1, 3, det_size, det_size]})
+                try:
+                    if cfg:
+                        yunet_gpu = core.compile_model(self.yunet_src, device, cfg)
+                        sface_gpu = core.compile_model(self.sface_src, device, cfg)
+                    else:
+                        yunet_gpu = core.compile_model(self.yunet_src, device)
+                        sface_gpu = core.compile_model(self.sface_src, device)
+                    chosen_cfg = f"{name}（检测输入 {det_size}）"
+                    self.det_size = det_size
+                    self.compile_tries.append(f"{name}@{det_size}: 成功")
+                    for obj, path in ((yunet_gpu, yb), (sface_gpu, sb)):
+                        try:
+                            buf = io.BytesIO()
+                            obj.export_model(buf)
+                            with open(path, "wb") as f:
+                                f.write(buf.getvalue())
+                        except Exception:
+                            pass  # 导出失败不影响使用，只是下次要重编译
                     try:
-                        buf = io.BytesIO()
-                        obj.export_model(buf)
-                        with open(path, "wb") as f:
-                            f.write(buf.getvalue())
+                        with open(tag + "_meta.json", "w", encoding="utf-8") as mf:
+                            json.dump({"det_size": det_size, "config": name}, mf)
                     except Exception:
-                        pass  # 导出失败不影响使用，只是下次要重编译
+                        pass
+                    break
+                except Exception as e:
+                    self.compile_tries.append(f"{name}@{det_size}: {_err_tail(e, 500)}")
+            if yunet_gpu is not None:
                 break
-            except Exception as e:
-                self.compile_tries.append(f"{name}: {_err_tail(e)}")
         if yunet_gpu is None:
             try:
                 devinfo = _gpu_device_info(core, device)
@@ -246,19 +266,19 @@ class OvEngine:
         return self._cpu_pair
 
     # ---------- 预处理（对齐 OpenCV 官方实现） ----------
-    @staticmethod
-    def _prep_detect(img):
-        """BGR uint8 → 右/下补边到 640x640 → NCHW float32（BGR，0-255，不归一化）。
-        等价 cv::dnn::blobFromImage(pad_image) 默认参数 + padWithDivisor。
-        超出 640 的边（竖屏视频等）先等比缩小再补边，返回缩放系数用于坐标还原。
+    def _prep_detect(self, img):
+        """BGR uint8 图 → 右/下补边到 det_size×det_size → NCHW float32（BGR，0-255，
+        不归一化）。等价 cv::dnn::blobFromImage(pad_image) 默认参数 + padWithDivisor。
+        超出边长（竖屏视频等）先等比缩小再补边，返回缩放系数用于坐标还原。
         """
+        det_size = self.det_size
         h, w = img.shape[:2]
         scale = 1.0
-        if h > _DET_SIZE or w > _DET_SIZE:
-            scale = _DET_SIZE / max(h, w)
+        if h > det_size or w > det_size:
+            scale = det_size / max(h, w)
             img = _resize(img, int(round(w * scale)), int(round(h * scale)))
             h, w = img.shape[:2]
-        pad = np.zeros((_DET_SIZE, _DET_SIZE, 3), dtype=np.float32)
+        pad = np.zeros((det_size, det_size, 3), dtype=np.float32)
         pad[:h, :w] = img
         blob = pad.transpose(2, 0, 1)[None]  # NCHW
         return np.ascontiguousarray(blob), scale
@@ -272,7 +292,7 @@ class OvEngine:
 
     # ---------- YuNet 解码（对齐 face_detect.cpp postProcess） ----------
     def _decode(self, outs, score_thr, nms_thr, top_k):
-        det_w = _DET_SIZE
+        det_w = self.det_size
         faces = []
         for i, s in enumerate(_STRIDES):
             cols = det_w // s
@@ -366,10 +386,11 @@ class OvEngine:
         """
         reasons = []
         info = {"device": self.device, "ov_version": self.ov_version,
-                "devices": self.devices, "compile_ms": self.compile_ms}
+                "devices": self.devices, "compile_ms": self.compile_ms,
+                "det_size": self.det_size}
         rng = np.random.RandomState(20261230)
         # 1) YuNet GPU vs OpenVINO CPU（原始输出逐项对比）
-        blob = rng.randint(0, 256, (1, 3, _DET_SIZE, _DET_SIZE)).astype(np.float32)
+        blob = rng.randint(0, 256, (1, 3, self.det_size, self.det_size)).astype(np.float32)
         req_g = self._req(self.yunet_gpu)
         req_c = self._req(self._cpu_models()[0])
         out_g = req_g.infer({self._yunet_in: blob})
