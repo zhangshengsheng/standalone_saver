@@ -1140,7 +1140,10 @@ def _rm_review_snapshot(snap):
 def reviews_list(status="pending"):
     conn = db()
     rows = conn.execute(
-        """SELECT fr.*, v.category FROM face_reviews fr
+        """SELECT fr.id, fr.video_rel, fr.ts, fr.snapshot, fr.quality, fr.status,
+                  fr.created_at, fr.resolved_at, fr.resolved_pid, fr.candidates,
+                  v.category
+           FROM face_reviews fr
            LEFT JOIN video_ai v ON v.rel = fr.video_rel
            WHERE fr.status=? ORDER BY fr.id DESC LIMIT 200""", (status,)).fetchall()
     items = []
