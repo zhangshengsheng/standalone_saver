@@ -57,10 +57,16 @@ RUN if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
             /tmp/intel-neo/intel-igc-core_1.0.17537.24_amd64.deb \
             /tmp/intel-neo/intel-igc-opencl_1.0.17537.24_amd64.deb \
             /tmp/intel-neo/intel-opencl-icd-legacy1_24.35.30872.36_amd64.deb \
+        && { dpkg -L intel-igc-core intel-igc-opencl 2>/dev/null | grep '\.so' | xargs -r -n1 dirname; \
+             find /usr/lib -name 'libigdfcl.so*' 2>/dev/null | xargs -r -n1 dirname; } \
+           | sort -u | sed '/^$/d' > /etc/ld.so.conf.d/igc-fcl.conf \
+        && ldconfig \
+        && ldconfig -p | grep -q "libigdfcl.so.1" \
         && rm -rf /var/lib/apt/lists/* /tmp/intel-neo \
         && test -f /usr/lib/x86_64-linux-gnu/intel-opencl/libigdrcl_legacy1.so \
         && test -f /etc/OpenCL/vendors/intel_legacy1.icd \
         && dpkg -s libigdgmm12 >/dev/null \
+        && echo "IGC FCL 前端 -> $(ldconfig -p | grep -m1 libigdfcl)" \
         && echo "NEO legacy1 ICD -> $(cat /etc/OpenCL/vendors/intel_legacy1.icd)"; \
     else rm -rf /tmp/intel-neo; fi
 
@@ -133,7 +139,7 @@ except Exception:
     traceback.print_exc()
 PYEOF
 echo "===== LIBRARIES ====="
-ldconfig -p 2>/dev/null | grep -E 'libvpl|libmfx|libva|libOpenCL|libigdrcl|libigc|libigdgmm'
+ldconfig -p 2>/dev/null | grep -E 'libvpl|libmfx|libva|libOpenCL|libigdrcl|libigc|libigdfcl|libigdgmm'
 EOF
 RUN chmod +x /opt/gpu/check-gpu.sh
 
