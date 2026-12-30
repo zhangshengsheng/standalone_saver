@@ -1541,11 +1541,15 @@ const SettingsView = {
                 <el-radio-button value="auto">自动探测</el-radio-button>
                 <el-radio-button value="cpu">CPU 推理</el-radio-button>
                 <el-radio-button value="gpu">Intel 核显优先（OpenCL）</el-radio-button>
+                <el-radio-button value="openvino">OpenVINO GPU</el-radio-button>
               </el-radio-group>
               <div style="color:#9aa8c0;font-size:12px;margin-top:4px">
                 当前生效：<b>{{ info && info.engine && info.engine.ai ? info.engine.ai.backend : '—' }}</b>
+                <span v-if="info && info.engine && info.engine.ai && info.engine.ai.ov_info && info.engine.ai.ov_info.ov_version">
+                  · OpenVINO {{ info.engine.ai.ov_info.ov_version.split('-')[0] }} · 交叉校验 SFace 余弦 {{ info.engine.ai.ov_info.sface_cosine }}
+                </span>
                 <span v-if="info && info.engine && info.engine.ai && info.engine.ai.fallback" style="color:#ff9aab">（GPU 调用失败，已回退 CPU · 详见上方告警）</span>
-                <span>· OpenCV 推理不支持时会安全回退 CPU</span>
+                <span>· 自动探测优先 OpenVINO GPU（静态 shape + GPU/CPU 交叉校验），未通过时回退 OpenCL / CPU</span>
               </div>
             </el-form-item>
             <el-form-item label="AI 并行数">
@@ -2327,8 +2331,9 @@ const AiView = {
                 <el-radio-button value="auto">自动</el-radio-button>
                 <el-radio-button value="cpu">CPU</el-radio-button>
                 <el-radio-button value="gpu">GPU 优先</el-radio-button>
+                <el-radio-button value="openvino">OpenVINO</el-radio-button>
               </el-radio-group>
-              <span class="thr-hint">仅当模型真实推理成功时才启用 GPU，否则自动回退 CPU</span>
+              <span class="thr-hint">仅当模型真实推理成功且 GPU/CPU 交叉校验通过时才启用 GPU，否则自动回退 CPU</span>
             </el-form-item>
             <el-form-item label="分析并行数">
               <el-input-number v-model="cfg.ai_workers" :min="1" :max="8" size="small" />

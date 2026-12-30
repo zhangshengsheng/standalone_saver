@@ -16,7 +16,7 @@ from starlette.background import BackgroundTask
 from . import ai as aimod, auth, cloud as cloudsvc, media, progress as prog, resources as res
 from .config import APP_DIR, CONF, conf_update, ensure_dirs
 
-APP_VERSION = "2.2.4"
+APP_VERSION = "2.3.0"
 WEB_DIR = os.path.join(APP_DIR, "web")
 
 app = FastAPI(title="智能锁视频监控中心", version=APP_VERSION, docs_url="/api/docs")
@@ -569,8 +569,8 @@ def ai_config(payload: dict = Body(...)):
     allowed = ("ai_match_threshold", "ai_recycle_empty", "ai_auto_analyze",
                "ai_backend", "ai_workers", "ai_cpu_threads", "cpu_load_limit")
     u = {k: payload[k] for k in allowed if k in payload}
-    if "ai_backend" in u and u["ai_backend"] not in ("auto", "cpu", "gpu"):
-        raise HTTPException(400, "ai_backend 仅支持 auto / cpu / gpu")
+    if "ai_backend" in u and u["ai_backend"] not in ("auto", "cpu", "gpu", "openvino"):
+        raise HTTPException(400, "ai_backend 仅支持 auto / cpu / gpu / openvino")
     conf_update(**u)
     if any(k in u for k in ("ai_backend", "ai_workers", "ai_cpu_threads")):
         aimod.sync_workers()
@@ -892,8 +892,8 @@ def settings_set(payload: dict = Body(...)):
     update = {k: payload[k] for k in allowed if k in payload}
     if "transcode_mode" in update and update["transcode_mode"] not in ("auto", "gpu", "cpu", "software"):
         raise HTTPException(400, "transcode_mode 仅支持 auto / gpu / cpu")
-    if "ai_backend" in update and update["ai_backend"] not in ("auto", "cpu", "gpu"):
-        raise HTTPException(400, "ai_backend 仅支持 auto / cpu / gpu")
+    if "ai_backend" in update and update["ai_backend"] not in ("auto", "cpu", "gpu", "openvino"):
+        raise HTTPException(400, "ai_backend 仅支持 auto / cpu / gpu / openvino")
     if "save_dir" in update and update["save_dir"]:
         os.makedirs(update["save_dir"], exist_ok=True)
     conf_update(**update)

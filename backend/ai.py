@@ -23,6 +23,7 @@ import numpy as np
 from .config import APP_DIR, CONF, DATA_DIR, LOCK, runtime_save
 from . import progress as prog
 from . import resources as res
+from . import ov_engine as ove
 
 DB_FILE = os.path.join(DATA_DIR, "ai.db")
 DATA_MODEL_DIR = os.path.join(DATA_DIR, "models")
@@ -84,6 +85,7 @@ _WORKERS = []
 _WORK_LOCK = threading.Lock()
 _cv = None  # 惰性加载的 cv2
 _BACKEND_CACHE = None  # 缓存探测到的推理后端
+_OV_INFO = {}  # OpenVINO 引擎探测信息（版本/交叉校验结果）
 
 
 def _ai_workers():
@@ -112,9 +114,10 @@ def _cv2():
     return _cv
 
 
-def _available_backends():
-    """按优先级列出可尝试的推理后端（Intel OpenCL → CPU）及跳过原因。
+def _available_backends(mode="auto"):
+    """按优先级列出可尝试的推理后端及跳过原因。
 
+    优先级：OpenVINO GPU（静态 shape + 交叉校验）→ OpenCV OpenCL → CPU。
     只有真实存在 /dev/dri 与 OpenCL 设备时才加入 GPU 候选，避免新版 OpenCV
     忽略 backend 参数后仍误报 GPU 执行；不检测 NVIDIA/CUDA。
     """
@@ -123,6 +126,13 @@ def _available_backends():
     devs = res.gpu_devices()
     out = []
     reasons = []
+    # OpenVINO GPU：设备未映射时直接跳过（编译必然失败）
+    if mode in ("auto", "gpu", "openvino") and devs.get("has_render_node"):
+        ok, why = ove.available()
+        if ok:
+            out.append(("ov", 0, "openvino", "gpu"))
+        else:
+            reasons.append(("openvino", why, "确认镜像内 openvino 运行库与 Intel OpenCL 驱动"))
     if (devs.get("has_render_node") or devs.get("opencl_device")) and dnn is not None and hasattr(dnn, "DNN_TARGET_OPENCL"):
         try:
             if cv2.ocl.haveOpenCL():
@@ -145,10 +155,23 @@ def _probe_backend(bid, tid):
     """用真实模型做一次推理实测，返回 (是否可用, 耗时毫秒, 失败原因)。
 
     仅检测到 GPU 设备不代表模型算子都支持：必须实际加载模型并执行推理，
-    检查输出无异常后才认定该后端可用。
+    检查输出无异常后才认定该后端可用。OpenVINO 后端额外做 GPU/CPU 交叉校验。
     """
-    cv2 = _cv2()
     t0 = time.perf_counter()
+    if bid == "ov":
+        try:
+            eng = ove.get_engine(MODEL_DIR, MODELS["yunet"]["file"], MODELS["sface"]["file"])
+        except Exception as e:
+            return False, 0, f"{type(e).__name__}: {str(e)[:220]}"
+        ms = round((time.perf_counter() - t0) * 1000, 1)
+        info = getattr(eng, "probe_info", {})
+        global _OV_INFO
+        _OV_INFO = dict(info)
+        res.check("ai", "openvino-crosscheck", "ok",
+                  f"GPU/CPU 交叉校验通过：YuNet 最大差 {info.get('yunet_gpu_cpu_max_diff', '—')}，"
+                  f"SFace 余弦 {info.get('sface_cosine', '—')}")
+        return True, ms, ""
+    cv2 = _cv2()
     try:
         yunet = cv2.FaceDetectorYN.create(
             os.path.join(MODEL_DIR, MODELS["yunet"]["file"]), "", (320, 320),
@@ -173,11 +196,15 @@ def _active_backend(refresh=False):
     mode = str(CONF.get("ai_backend") or "auto").lower()
     if _BACKEND_CACHE is not None and not refresh and _BACKEND_CACHE["mode"] == mode:
         return _BACKEND_CACHE
+    if refresh:
+        ove.drop_engine()
     st = models_status()
     res.diagnose_devices()
-    candidates, reasons = _available_backends()
+    candidates, reasons = _available_backends(mode)
     if mode == "cpu":
         candidates = [c for c in candidates if c[3] == "cpu"]
+    elif mode == "openvino":
+        candidates = [c for c in candidates if c[0] == "ov"]
     chosen = None
     probe_ms = 0
     failures = list(reasons)
@@ -196,37 +223,44 @@ def _active_backend(refresh=False):
             if device == "gpu":
                 failures.append((label, f"{label} 模型实测失败：{err}",
                                  "模型算子可能不被该 GPU 后端支持，已安全回退 CPU"))
-    elif mode in ("gpu", "auto") and res.gpu_devices().get("has_render_node"):
+    elif mode in ("gpu", "auto", "openvino") and res.gpu_devices().get("has_render_node"):
         failures.append(("models", "AI 模型未就绪，尚无法执行 GPU 推理实测", "请确认镜像内置模型完整"))
 
     if chosen is None:
+        if not candidates:  # 如 mode=openvino 但设备缺失：兜底 CPU
+            dnn = getattr(_cv2(), "dnn", None)
+            candidates = [(getattr(dnn, "DNN_BACKEND_OPENCV", 0),
+                           getattr(dnn, "DNN_TARGET_CPU", 0), "cpu", "cpu")]
         bid, tid, label, device = candidates[-1]
         chosen = (bid, tid, label, device)
     bid, tid, label, device = chosen
+    engine = "ov" if bid == "ov" else "cv2"
     devs = res.gpu_devices()
 
-    if device != "gpu" and mode in ("gpu", "auto") and failures:
+    if device != "gpu" and mode in ("gpu", "auto", "openvino") and failures:
         detail = "；".join(f"{n}: {r} {h}".strip() for n, r, h in failures)
         hint = "；".join(dict.fromkeys(h for _, _, h in failures if h))
         res.record_issue("ai", "ai_gpu_unavailable",
-                         "AI GPU 推理调用失败，已回退 CPU" if mode == "gpu"
+                         "AI GPU 推理调用失败，已回退 CPU" if mode in ("gpu", "openvino")
                          else "AI GPU 推理不可用，已使用 CPU",
-                         "GPU 未能通过真实模型推理验证" if mode == "gpu"
+                         "GPU 未能通过真实模型推理验证" if mode in ("gpu", "openvino")
                          else "检测到 GPU 设备但推理后端不可用",
                          detail=detail[:400], hint=hint[:300] or "请检查 /dev/dri 映射与 OpenCL 驱动",
-                         level="error" if mode == "gpu" else "warning")
+                         level="error" if mode in ("gpu", "openvino") else "warning")
     else:
         res.resolve_issue("ai_gpu_unavailable")
 
     _BACKEND_CACHE = {
         "backend": bid, "target": tid, "label": label, "device": device,
-        "mode": mode, "fallback": mode == "gpu" and device != "gpu",
+        "engine": engine,
+        "mode": mode, "fallback": mode in ("gpu", "openvino") and device != "gpu",
         "probe_ms": probe_ms,
         "gpu_device": devs.get("opencl_device") or (
             "renderD128" if devs.get("has_render_node") else ""),
         "dri_ready": devs.get("has_render_node", False),
         "reasons": [f"{n}: {r}" for n, r, _ in failures],
         "workers": _ai_workers(), "cpu_threads": _ai_threads(),
+        "ov_info": dict(_OV_INFO) if engine == "ov" else {},
         "issues": res.issues("ai"),
     }
     return _BACKEND_CACHE
@@ -259,6 +293,7 @@ def ai_engine_status():
             "fallback": b["fallback"], "workers": b["workers"],
             "cpu_threads": b["cpu_threads"], "probe_ms": b.get("probe_ms", 0),
             "reasons": b.get("reasons", []), "issues": res.issues("ai"),
+            "ov_info": b.get("ov_info", {}),
             "running": sum(1 for r in prog.snapshot("ai")["ai"]["running"]),
             "queued": sum(1 for r in prog.snapshot("ai")["ai"]["queued"])}
 
@@ -429,6 +464,10 @@ def _safe_unlink(path):
 
 
 def _detectors():
+    """按当前后端构建推理器。返回 dict：
+    {"engine": "ov"|"cv2", "ov": 引擎, "yunet": 检测器, "sface": 对齐/特征器, "hog": 人体}
+    对齐（alignCrop）恒用 OpenCV CPU 实现，保证特征空间与既有样本库一致。
+    """
     cv2 = _cv2()
     st = models_status()
     if not st["ready"]:
@@ -436,20 +475,29 @@ def _detectors():
     b = _active_backend()
     ym = os.path.join(MODEL_DIR, MODELS["yunet"]["file"])
     sm = os.path.join(MODEL_DIR, MODELS["sface"]["file"])
+    sface_cpu = None
     try:
+        sface_cpu = cv2.FaceRecognizerSF.create(sm, "", 0, 0)
+        if b.get("engine") == "ov":
+            ov = ove.get_engine(MODEL_DIR, MODELS["yunet"]["file"], MODELS["sface"]["file"])
+            return {"engine": "ov", "ov": ov, "sface": sface_cpu, "hog": _hog()}
         yunet = cv2.FaceDetectorYN.create(
             ym, "", (320, 320), score_threshold=0.6,
             nms_threshold=0.3, top_k=5000,
             backend_id=b["backend"], target_id=b["target"])
-        sface = cv2.FaceRecognizerSF.create(
-            sm, "", backend_id=b["backend"], target_id=b["target"])
     except (TypeError, cv2.error):
         # 旧版 OpenCV 不支持显式 backend/target 参数
         yunet = cv2.FaceDetectorYN.create(ym, "", (320, 320), score_threshold=0.6)
-        sface = cv2.FaceRecognizerSF.create(sm, "")
+        if sface_cpu is None:
+            sface_cpu = cv2.FaceRecognizerSF.create(sm, "")
+    return {"engine": "cv2", "yunet": yunet, "sface": sface_cpu, "hog": _hog()}
+
+
+def _hog():
+    cv2 = _cv2()
     hog = cv2.HOGDescriptor()
     hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
-    return yunet, sface, hog
+    return hog
 
 
 # ---------------- 抽帧 ----------------
@@ -554,7 +602,7 @@ def analyze_video(rel, progress_cb=None):
         raise FileNotFoundError(rel)
     conn = db()
     try:
-        yunet, sface, hog = _detectors()
+        det = _detectors()
     except RuntimeError as e:
         conn.close()
         _mark(rel, "ERROR", 0, 0, 0, str(e), 0)
@@ -584,15 +632,18 @@ def analyze_video(rel, progress_cb=None):
             ts = i / max(1.0, frames / (duration or frames))
             # 人体检测（HOG）
             try:
-                rects, _w = hog.detectMultiScale(img, winStride=(8, 8), scale=1.05)
+                rects, _w = det["hog"].detectMultiScale(img, winStride=(8, 8), scale=1.05)
                 if len(rects):
                     person_hits += 1
             except Exception:
                 pass
-            # 人脸检测
-            hgt, wid = img.shape[:2]
-            yunet.setInputSize((wid, hgt))
-            ok, faces = yunet.detect(img)
+            # 人脸检测（OpenVINO GPU 或 OpenCV）
+            if det["engine"] == "ov":
+                faces = det["ov"].detect(img)
+            else:
+                hgt, wid = img.shape[:2]
+                det["yunet"].setInputSize((wid, hgt))
+                _ok, faces = det["yunet"].detect(img)
             if faces is not None and len(faces):
                 for frow in faces[:3]:
                     score = float(frow[14])
@@ -600,8 +651,11 @@ def analyze_video(rel, progress_cb=None):
                         continue
                     face_hits += 1
                     try:
-                        aligned = sface.alignCrop(img, frow)
-                        feat = np.array(sface.feature(aligned), dtype=np.float32).flatten()
+                        aligned = det["sface"].alignCrop(img, frow)
+                        if det["engine"] == "ov":
+                            feat = np.asarray(det["ov"].feature(aligned), dtype=np.float32).flatten()
+                        else:
+                            feat = np.array(det["sface"].feature(aligned), dtype=np.float32).flatten()
                     except Exception:
                         continue
                     pid, sim, is_match = _match_person(conn, feat)
@@ -969,6 +1023,7 @@ def _worker_loop():
                                  detail=detail,
                                  hint="已自动刷新后端探测；若持续失败请检查 /dev/dri 或改用 CPU 后端",
                                  level="warning")
+                ove.drop_engine()
                 try:
                     _active_backend(refresh=True)
                 except Exception:

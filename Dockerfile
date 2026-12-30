@@ -31,6 +31,34 @@ RUN if [ -d /usr/lib/x86_64-linux-gnu/dri ]; then \
         test -f /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so; \
     fi
 
+# ---------------------------------------------------------------------------
+# Intel NEO OpenCL 运行时（legacy1 分支，Gen11/Jasper Lake N5105 官方支持线）
+#   - intel-igc-core / intel-igc-opencl 1.0.17537.24  : IGC 编译器
+#   - libigdgmm12 22.5.0                              : GMM 内存管理
+#   - intel-opencl-icd-legacy1 24.35.30872.36         : Gen8/9/11 专用 OpenCL ICD
+# 注意：
+#   1) 26.x 起常规包仅支持 Gen12+，Gen11 必须用 24.35 legacy1 包（官方文档）。
+#   2) intel-igc-opencl 约 117MB，超 GitHub 单文件 100MB 限制无法进仓库，
+#      改为构建期从官方 release 下载并用 SHA256 校验（可复现）；
+#      其余包固化在 vendor/intel-neo/，校验和见 IMAGE-VERSIONS.md。
+#   3) 仅 amd64 安装；arm64 构建跳过。
+# ---------------------------------------------------------------------------
+COPY vendor/intel-neo/ /tmp/intel-neo/
+RUN if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+        && curl -fsSL --retry 3 -o /tmp/intel-neo/intel-igc-opencl_1.0.17537.24_amd64.deb \
+           "https://github.com/intel/intel-graphics-compiler/releases/download/igc-1.0.17537.24/intel-igc-opencl_1.0.17537.24_amd64.deb" \
+        && echo "dd016400f87fa2b6a9fa9fbcca7eb4a2629174a29de679709f9bec5cede88b0e  /tmp/intel-neo/intel-igc-opencl_1.0.17537.24_amd64.deb" | sha256sum -c - \
+        && apt-get install -y --no-install-recommends \
+            /tmp/intel-neo/intel-igc-core_1.0.17537.24_amd64.deb \
+            /tmp/intel-neo/intel-igc-opencl_1.0.17537.24_amd64.deb \
+            /tmp/intel-neo/libigdgmm12_22.5.0_amd64.deb \
+            /tmp/intel-neo/intel-opencl-icd-legacy1_24.35.30872.36_amd64.deb \
+        && rm -rf /var/lib/apt/lists/* /tmp/intel-neo \
+        && test -f /usr/lib/x86_64-linux-gnu/libigdrcl_legacy1.so \
+        && echo "NEO legacy1 ICD:" && cat /etc/OpenCL/vendors/*.icd; \
+    else rm -rf /tmp/intel-neo; fi
+
 # GPU 诊断脚本：容器内执行 /opt/gpu/check-gpu.sh 输出完整链路状态
 RUN mkdir -p /opt/gpu && cat > /opt/gpu/check-gpu.sh <<'EOF'
 #!/bin/sh
@@ -46,8 +74,10 @@ echo "===== FFMPEG ENCODERS ====="
 ffmpeg -hide_banner -encoders 2>/dev/null | grep -E 'qsv|vaapi'
 echo "===== OPENCL ====="
 command -v clinfo >/dev/null 2>&1 && clinfo | grep -E 'Platform Name|Device Name|Device Vendor' || echo "clinfo not installed"
+echo "===== OPENVINO ====="
+python -c "import openvino as ov; c=ov.Core(); print('openvino', ov.__version__); print('devices:', ', '.join(c.get_available_devices()) or '(none)')" 2>&1
 echo "===== LIBRARIES ====="
-ldconfig -p 2>/dev/null | grep -E 'libvpl|libmfx|libva|libOpenCL'
+ldconfig -p 2>/dev/null | grep -E 'libvpl|libmfx|libva|libOpenCL|libigdrcl|libigc|libigdgmm'
 EOF
 RUN chmod +x /opt/gpu/check-gpu.sh
 

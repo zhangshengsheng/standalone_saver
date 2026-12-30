@@ -4,3 +4,6 @@ pycryptodome>=3.19
 pillow>=10.0
 numpy>=1.24
 opencv-python-headless>=4.8
+# OpenVINO GPU 推理（pip 轮自带 GPU 插件，需系统 Intel OpenCL 运行时支持）
+# 仅 x86_64 安装；openvino GPU 需镜像内 Intel NEO legacy1 运行时（见 Dockerfile）
+openvino==2025.4.1; platform_machine == "x86_64"

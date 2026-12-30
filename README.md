@@ -70,9 +70,15 @@ TZ=Asia/Shanghai
 
 所有数据（配置、凭证、录像、日志、缩略图、回收站）都在 `DATA_DIR` 内；指向 NAS 共享目录即可直接归档到 NAS。
 
-镜像已内置 ffmpeg 与 YuNet / SFace 两个 ONNX 识别模型（约 39 MB），构建与运行均无需再从 GitHub 下载模型。
+镜像已内置 ffmpeg、YuNet / SFace 两个 ONNX 识别模型（约 39 MB）与 **Intel NEO legacy1 OpenCL 运行时 + OpenVINO 2025.4.1**（amd64），构建与运行均无需再从 GitHub 下载模型或 GPU 运行库。
 
-仅支持 **Intel 核显硬件加速**（不考虑 NVIDIA）：转码按优先级实测 `h264_vaapi`（VAAPI）→ `h264_qsv`（QSV）→ `libx264`，只有短片真实编码成功才启用该后端，且 VAAPI 与 QSV 状态独立、失败原因分别记录；AI 推理优先使用 Intel OpenCL（同样需真实模型推理实测通过），不可用时回退 CPU。Intel 核显（如 N5105 / N5015 / N100）启用硬件加速需取消 `docker-compose.yml` 中 `/dev/dri:/dev/dri` 的注释并重启容器（必要时按 `getent group render` 配置 `group_add`），系统设置页可查看当前生效的编码器与推理后端。VAAPI / QSV / OpenCL 三条链路相互独立：OpenCL 失败不影响硬件转码。
+仅支持 **Intel 核显硬件加速**（不考虑 NVIDIA）：
+
+- **转码**按优先级实测 `h264_vaapi`（VAAPI）→ `h264_qsv`（QSV）→ `libx264`，只有短片真实编码成功才启用该后端，且 VAAPI 与 QSV 状态独立、失败原因分别记录。
+- **AI 推理**按优先级实测 **OpenVINO GPU（静态 shape + GPU/CPU 交叉校验）→ OpenCV OpenCL → CPU**。OpenVINO 后端把 YuNet/SFace 固定为静态 shape 编译 GPU（规避 Gen11 动态 shape 输出乱码的 openvino#36831 bug），且探测时用同一输入对比 GPU 与 CPU 输出（YuNet 逐项比对 + SFace 特征余弦 ≥0.99），一致才启用，防止"设备在但结果是错的"；SFace 对齐仍用 OpenCV CPU 实现，GPU 特征与既有特征库同一空间。
+- 三条链路相互独立：OpenVINO/OpenCL 失败不影响硬件转码，AI GPU 失败自动回退 CPU 并推送告警。
+
+Intel 核显（如 N5105 / N5015 / N100）启用硬件加速需取消 `docker-compose.yml` 中 `/dev/dri:/dev/dri` 的注释并重启容器（必要时按 `getent group render` 配置 `group_add`），系统设置页可查看当前生效的编码器与推理后端。容器内可执行 `/opt/gpu/check-gpu.sh` 一次输出 DRI 设备、VAAPI、ffmpeg 编码器、OpenCL、OpenVINO 与依赖库的完整链路状态。NEO/OpenVINO 组件版本与 SHA256 见 `IMAGE-VERSIONS.md`（N5105 属 Gen11，必须使用 24.35 legacy1 系列 NEO 包，26.x 常规包仅支持 Gen12+）。
 
 ### 进度管理与 CPU / GPU 分工
 
@@ -85,12 +91,12 @@ TZ=Asia/Shanghai
 | `transcode_mode` | `auto` 优先 GPU / `gpu` 仅硬件编码 / `cpu` 仅 libx264 | `auto` |
 | `transcode_workers` | 并行转码任务数 | `2` |
 | `transcode_cpu_threads` | 单个 ffmpeg 任务的 CPU 线程数 | `2` |
-| `ai_backend` | `auto` 自动探测 / `cpu` 强制 CPU / `gpu` 优先 Intel OpenCL | `auto` |
+| `ai_backend` | `auto` 自动探测（OpenVINO GPU → OpenCL → CPU）/ `cpu` 强制 CPU / `gpu` 优先 Intel 核显 / `openvino` 仅 OpenVINO | `auto` |
 | `ai_workers` | 并行 AI 分析线程数 | `2` |
 | `ai_cpu_threads` | OpenCV 推理线程数 | `2` |
 | `cpu_load_limit` | CPU 负载上限（%），超过时暂停派发新任务，`0` 不限载 | `80` |
 
-**N5105 / N5015 等 4 核低功耗 CPU 推荐**：映射 `/dev/dri` → 转码选「GPU 硬件编码」（自动按 VAAPI → QSV 优先级实测选择）、转码并发 1、AI 后端「自动探测」（真实模型推理成功才用 OpenCL GPU，否则回退 CPU）、AI 并发 2、各 CPU 线程数 2、CPU 限载 75%。核显做转码、CPU/GPU 做识别，两条管线并行且不会长期占满 CPU，不影响 NAS 文件共享与其它容器。系统设置页可一键应用该预设。镜像已固化 VAAPI（iHD 驱动）、oneVPL（QSV）与 OpenCL ICD Loader，容器重建无需重新安装；容器内可执行 `/opt/gpu/check-gpu.sh` 查看完整 GPU 链路诊断。注意：Intel OpenCL GPU Runtime 需单独验证后再固化，OpenCL 失败不影响 VAAPI/QSV 硬件转码。
+**N5105 / N5015 等 4 核低功耗 CPU 推荐**：映射 `/dev/dri` → 转码选「GPU 硬件编码」（自动按 VAAPI → QSV 优先级实测选择）、转码并发 1、AI 后端「自动探测」（真实模型推理成功才用 OpenCL GPU，否则回退 CPU）、AI 并发 2、各 CPU 线程数 2、CPU 限载 75%。核显做转码、CPU/GPU 做识别，两条管线并行且不会长期占满 CPU，不影响 NAS 文件共享与其它容器。系统设置页可一键应用该预设。镜像已固化 VAAPI（iHD 驱动）、oneVPL（QSV）、Intel NEO legacy1 OpenCL 运行时与 OpenVINO 2025.4.1，容器重建无需重新安装；容器内可执行 `/opt/gpu/check-gpu.sh` 查看完整 GPU 链路诊断。OpenVINO/OpenCL 失败不影响 VAAPI/QSV 硬件转码。
 
 任务进度页支持对两条管线分别**暂停 / 继续 / 取消排队 / 取消单条**，并展示 `/dev/dri` 节点、OpenCL 设备、实测推理耗时与 CPU 负载；服务重启后未完成的 AI 与转码任务会自动恢复（断点续跑）。
 

@@ -49,8 +49,10 @@ services:
       # 数据持久化；冒号左侧可改为 NAS 路径，例如 /vol1/1000/SmartLock
       - "${DATA_DIR:-./data}:/data"
 
-    # Intel 核显（如 N5105 / N100）启用 VAAPI / QSV 硬件转码时，取消下面 2 行注释，
-    # 并在「系统设置 → 转码设置」中选择「GPU 硬件编码」：
+    # Intel 核显（如 N5105 / N100）启用硬件加速时，取消下面 2 行注释：
+    #   - 转码：VAAPI / QSV 硬件编码（「系统设置 → 转码设置」选「GPU 硬件编码」）
+    #   - AI 识别：OpenVINO GPU 推理（「AI 后端」选「自动/OpenVINO」，镜像已内置
+    #     Intel NEO legacy1 运行时 + OpenVINO 2025.4.1，自动探测通过才启用）
     # devices:
     #   - /dev/dri:/dev/dri
     # 应用以非 root 用户运行时，若仍无设备权限，取消下面 2 行注释并把 105 改为
