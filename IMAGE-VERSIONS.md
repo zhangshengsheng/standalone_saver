@@ -45,9 +45,14 @@
 
 - 官方校验文件：`ww35.sum`（同步保存于 `vendor/intel-neo/ww35.sum`）。
 - deb 固化位置：`vendor/intel-neo/`，仅 amd64 构建时安装。
-  例外：`intel-igc-opencl_1.0.17537.24_amd64.deb`（约 117MB）超 GitHub 单文件
-  100MB 限制，改为 **Dockerfile 构建期从官方 release 下载并 SHA256 校验**，
-  校验值固化在 Dockerfile 中，构建同样可复现。
+  例外说明：
+  1. `intel-igc-opencl_1.0.17537.24_amd64.deb`（约 117MB）超 GitHub 单文件
+     100MB 限制，改为 **Dockerfile 构建期从官方 release 下载并 SHA256 校验**，
+     校验值固化在 Dockerfile 中，构建同样可复现。
+  2. `libigdgmm12_22.5.0_amd64.deb` **不再安装**：icd-legacy1 对 gmmlib 的依赖
+     为 `libigdgmm12 (>= 22.5.0)` 非精确版本，Debian Trixie 仓库自带更新版本
+     （已随 intel-media-va-driver 安装）；再装 22.5.0 属"降级"会被 apt 拒绝。
+     vendor/ 内仅保留存档，实际使用仓库版本（gmmlib 22.x 同 soname ABI 兼容）。
 - 未安装 Ubuntu 发行版的 NEO 包；未把 Mesa Rusticl 当作 Intel NEO（镜像不含
   `mesa-opencl-icd`）。
 

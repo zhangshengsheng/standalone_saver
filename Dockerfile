@@ -34,14 +34,18 @@ RUN if [ -d /usr/lib/x86_64-linux-gnu/dri ]; then \
 # ---------------------------------------------------------------------------
 # Intel NEO OpenCL 运行时（legacy1 分支，Gen11/Jasper Lake N5105 官方支持线）
 #   - intel-igc-core / intel-igc-opencl 1.0.17537.24  : IGC 编译器
-#   - libigdgmm12 22.5.0                              : GMM 内存管理
 #   - intel-opencl-icd-legacy1 24.35.30872.36         : Gen8/9/11 专用 OpenCL ICD
+#   - libigdgmm12                                     : 用 Trixie 仓库自带版本
 # 注意：
 #   1) 26.x 起常规包仅支持 Gen12+，Gen11 必须用 24.35 legacy1 包（官方文档）。
-#   2) intel-igc-opencl 约 117MB，超 GitHub 单文件 100MB 限制无法进仓库，
+#   2) icd-legacy1 依赖 libigdgmm12 (>= 22.5.0) 为非精确依赖，Debian Trixie
+#      仓库自带的版本更新且已随 intel-media-va-driver 安装；若再装 vendor 里的
+#      22.5.0 会构成"降级"被 apt 拒绝（-y 需要 --allow-downgrades），因此不再
+#      安装 gmmlib deb，统一使用仓库版本（vendor/ 内仍保留存档）。
+#   3) intel-igc-opencl 约 117MB，超 GitHub 单文件 100MB 限制无法进仓库，
 #      改为构建期从官方 release 下载并用 SHA256 校验（可复现）；
 #      其余包固化在 vendor/intel-neo/，校验和见 IMAGE-VERSIONS.md。
-#   3) 仅 amd64 安装；arm64 构建跳过。
+#   4) 仅 amd64 安装；arm64 构建跳过。
 # ---------------------------------------------------------------------------
 COPY vendor/intel-neo/ /tmp/intel-neo/
 RUN if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
@@ -52,10 +56,10 @@ RUN if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
         && apt-get install -y --no-install-recommends \
             /tmp/intel-neo/intel-igc-core_1.0.17537.24_amd64.deb \
             /tmp/intel-neo/intel-igc-opencl_1.0.17537.24_amd64.deb \
-            /tmp/intel-neo/libigdgmm12_22.5.0_amd64.deb \
             /tmp/intel-neo/intel-opencl-icd-legacy1_24.35.30872.36_amd64.deb \
         && rm -rf /var/lib/apt/lists/* /tmp/intel-neo \
         && test -f /usr/lib/x86_64-linux-gnu/libigdrcl_legacy1.so \
+        && test -f /usr/lib/x86_64-linux-gnu/libigdgmm.so.12 \
         && echo "NEO legacy1 ICD:" && cat /etc/OpenCL/vendors/*.icd; \
     else rm -rf /tmp/intel-neo; fi
 
