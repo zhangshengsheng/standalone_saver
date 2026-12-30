@@ -16,7 +16,7 @@ from starlette.background import BackgroundTask
 from . import ai as aimod, auth, cloud as cloudsvc, media, progress as prog, resources as res
 from .config import APP_DIR, CONF, conf_update, ensure_dirs
 
-APP_VERSION = "2.4.6"
+APP_VERSION = "2.4.7"
 WEB_DIR = os.path.join(APP_DIR, "web")
 
 app = FastAPI(title="智能锁视频监控中心", version=APP_VERSION, docs_url="/api/docs")
@@ -820,6 +820,19 @@ def notifications_clear():
 def recycle():
     media.purge_recycle()
     return {"items": media.recycle_list(), "keep_days": int(CONF.get("keep_recycle_days", 30))}
+
+
+@app.get("/api/recycle/file", dependencies=[Depends(authed)])
+def recycle_file(id: str = Query(...)):
+    """回收站条目预览（直接流式返回原文件，浏览器 video 标签可拖动播放）。"""
+    try:
+        p = media.recycle_file_path(id)
+    except Exception as e:
+        raise HTTPException(404, str(e))
+    ext = os.path.splitext(p)[1].lower()
+    ctype = {".mp4": "video/mp4", ".ts": "video/mp2t", ".mov": "video/quicktime"}.get(
+        ext, "application/octet-stream")
+    return FileResponse(p, media_type=ctype, filename=os.path.basename(p))
 
 
 @app.post("/api/recycle/restore", dependencies=[Depends(authed)])

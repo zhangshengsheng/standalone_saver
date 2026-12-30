@@ -1306,11 +1306,28 @@ const RecycleView = {
     const items = ref([]);
     const keepDays = ref(30);
     const loading = ref(true);
+    const prevDlg = reactive({ open: false, id: '', name: '' });
     async function load() {
       loading.value = true;
       try { const d = await api('/api/recycle'); items.value = d.items; keepDays.value = d.keep_days; }
       catch (e) { ElMessage.error(e.message); }
       finally { loading.value = false; }
+    }
+    function reasonType(r) {
+      if (!r || r.includes('未记录')) return 'info';
+      if (r.includes('无人')) return 'warning';
+      if (r.includes('损坏')) return 'danger';
+      if (r.includes('保留期')) return 'warning';
+      return 'info';
+    }
+    function preview(row) {
+      prevDlg.id = row.id;
+      prevDlg.name = row.orig;
+      prevDlg.open = true;
+    }
+    function closePrev() {
+      prevDlg.open = false;
+      prevDlg.id = '';
     }
     async function restore(row) {
       try {
@@ -1326,7 +1343,7 @@ const RecycleView = {
       } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败'); }
     }
     onMounted(load);
-    return { items, keepDays, loading, load, restore, purge, fmtSize };
+    return { items, keepDays, loading, load, restore, purge, fmtSize, prevDlg, preview, closePrev, reasonType };
   },
   template: `
   <div v-loading="loading">
@@ -1336,19 +1353,30 @@ const RecycleView = {
     </div>
     <div class="panel">
       <el-table :data="items" style="width:100%">
-        <el-table-column prop="orig" label="原文件" min-width="240" show-overflow-tooltip />
-        <el-table-column label="大小" width="110"><template #default="{ row }">{{ fmtSize(row.size) }}</template></el-table-column>
-        <el-table-column prop="deleted_time" label="删除时间" width="180" />
-        <el-table-column label="剩余" width="100"><template #default="{ row }">{{ row.days_left }} 天</template></el-table-column>
-        <el-table-column label="操作" width="180">
+        <el-table-column prop="orig" label="原文件" min-width="220" show-overflow-tooltip />
+        <el-table-column label="删除原因" width="170">
           <template #default="{ row }">
-            <el-button size="small" type="primary" text @click="restore(row)">恢复</el-button>
+            <el-tag :type="reasonType(row.reason)" size="small" effect="plain">{{ row.reason }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="大小" width="100"><template #default="{ row }">{{ fmtSize(row.size) }}</template></el-table-column>
+        <el-table-column prop="deleted_time" label="删除时间" width="160" />
+        <el-table-column label="剩余" width="90"><template #default="{ row }">{{ row.days_left }} 天</template></el-table-column>
+        <el-table-column label="操作" width="210">
+          <template #default="{ row }">
+            <el-button size="small" type="primary" text @click="preview(row)">预览</el-button>
+            <el-button size="small" type="success" text @click="restore(row)">恢复</el-button>
             <el-button size="small" type="danger" text @click="purge(row)">彻底删除</el-button>
           </template>
         </el-table-column>
       </el-table>
       <el-empty v-if="!items.length" description="回收站是空的" />
     </div>
+    <el-dialog v-model="prevDlg.open" :title="'预览：' + prevDlg.name" width="720px" @close="closePrev" destroy-on-close>
+      <video v-if="prevDlg.id" controls autoplay
+             :src="'/api/recycle/file?id=' + encodeURIComponent(prevDlg.id)"
+             style="width:100%;border-radius:10px;background:#000;max-height:60vh" />
+    </el-dialog>
   </div>`,
 };
 

@@ -1083,7 +1083,7 @@ def _recycle_save(items):
     json.dump(items, open(_recycle_index_path(), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
 
-def move_to_recycle(rel_path):
+def move_to_recycle(rel_path, reason="手动删除"):
     src = safe_join(rel_path)
     if not os.path.isfile(src):
         raise FileNotFoundError("文件不存在: " + rel_path)
@@ -1110,6 +1110,7 @@ def move_to_recycle(rel_path):
                   "file": RECYCLE_DIRNAME + "/" + bin_name,
                   "deleted_at": int(time.time()),
                   "size": os.path.getsize(dst),
+                  "reason": str(reason or "手动删除")[:60],
                   "meta": meta_load().get(rel_norm)})
     _recycle_save(items)
     meta_del(rel_norm)
@@ -1174,10 +1175,23 @@ def recycle_list():
     out = []
     for x in reversed(recycle_load()):
         out.append({**x,
+                    "reason": x.get("reason") or "（旧条目，未记录原因）",
                     "size_text": human_size(x.get("size") or 0),
                     "deleted_time": fmt_dt(x.get("deleted_at")),
                     "days_left": max(0, keep - int((now - x["deleted_at"]) / 86400))})
     return out
+
+
+def recycle_file_path(item_id):
+    """返回回收站条目的绝对路径与文件名，用于预览。防止路径穿越。"""
+    entry = next((x for x in recycle_load() if x["id"] == item_id), None)
+    if not entry:
+        raise FileNotFoundError("回收站条目不存在")
+    bin_dir = recycle_dir()
+    p = os.path.realpath(os.path.join(bin_dir, entry["id"]))
+    if os.path.dirname(p) != os.path.realpath(bin_dir) or not os.path.isfile(p):
+        raise FileNotFoundError("回收站文件不存在")
+    return p
 
 
 # ---------------- 存储统计 / 保留策略 ----------------
@@ -1248,7 +1262,7 @@ def cleanup_expired(days=None):
         ts = (item.get("event_ts") or item["saved_ts"] * 1000) / 1000
         if ts < cutoff:
             try:
-                move_to_recycle(item["rel"])
+                move_to_recycle(item["rel"], f"超过 {days} 天保留期（自动清理）")
                 moved += 1
             except Exception:
                 pass

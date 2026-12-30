@@ -895,7 +895,7 @@ def analyze_video(rel, progress_cb=None):
     if cat == "EMPTY" and _conf("ai_recycle_empty", False):
         try:
             with LOCK:
-                media.move_to_recycle(rel)
+                media.move_to_recycle(rel, "无人（AI 自动清理）")
             human_log(f"无人录像已移入回收站: {rel}")
         except Exception:
             pass

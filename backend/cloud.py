@@ -595,7 +595,7 @@ def scan_and_fix_corrupt():
                 pass
         else:
             try:
-                media.move_to_recycle(rel)
+                media.move_to_recycle(rel, "源文件损坏（重新下载无效）")
                 recycled.append(rel)
                 media.notify("warning", "损坏录像已移入回收站",
                              f"{rel} 云端源损坏且重新下载无效，可从回收站恢复")
