@@ -178,7 +178,7 @@ def _ffmpeg_transcode_cmd(src, dst, encoder=None):
     return [
         shutil.which("ffmpeg"), "-y",
         "-err_detect", "ignore_err",   # 容忍损坏的 NAL 单元，尽力解出可用画面
-        "-fflags", "+genpts",
+        "-fflags", "+genpts+discardcorrupt",
         "-i", src,
         *_encoder_args(encoder or pick_encoder()),
         "-r", "20",                    # 固定帧率，避免浮动帧率导致解析失败
@@ -189,19 +189,98 @@ def _ffmpeg_transcode_cmd(src, dst, encoder=None):
     ]
 
 
-def _run_transcode(src, dst, timeout=600):
-    """转码并自动回退：硬件编码中途失败时改用 libx264 重跑一次。"""
+_ERR_KEYS = ("error", "invalid", "corrupt", "failed", "moov atom", "no space",
+             "permission denied", "could not", "truncated", "unsupported",
+             "non monotonically", "packet")
+_STAT_KEYS = ("frame=", "fps=", "kb/s:", "qavg:", "size=", "time=", "speed=",
+              "conversion failed!", "starting second pass", "built with",
+              "configuration:", "libavutil", "libavcodec", "libavformat",
+              "ffmpeg version")
+
+
+def _ffmpeg_error_detail(stderr, max_lines=3):
+    """抽取 ffmpeg 真正的报错行，避免只报末尾 kb/s、Qavg 等统计信息。"""
+    lines = [l.strip() for l in (stderr or "").splitlines() if l.strip()]
+    errs = []
+    for l in lines:
+        low = l.lower()
+        if any(k in low for k in _STAT_KEYS):
+            continue
+        if any(k in low for k in _ERR_KEYS) and l not in errs:
+            errs.append(l)
+    picked = errs[:max_lines] or [l for l in lines if l.lower() not in _STAT_KEYS][-max_lines:]
+    return "；".join(x[-180:] for x in picked)[:320] or "ffmpeg 未输出错误信息"
+
+
+def _transcode_variants(src, dst, timeout=600):
+    """按可靠性依次给出转码方案：首选 → 软件编码 → 无音频 → 保守容错。
+
+    小米云录像偶有损坏的体积/音频包，ffmpeg 5.x 遇到坏包可能直接
+    Conversion failed；去掉音频或放宽解码容错通常能救回可播放画面。
+    """
     enc = pick_encoder()
-    r = subprocess.run(_ffmpeg_transcode_cmd(src, dst, enc),
-                       capture_output=True, text=True, errors="replace", timeout=timeout)
-    bad = (r.returncode != 0 or not os.path.isfile(dst) or os.path.getsize(dst) < 4096)
-    if bad and enc != "libx264":
-        _HW_BLACKLIST.add(enc)
-        pick_encoder(refresh=True)
+    yield _ffmpeg_transcode_cmd(src, dst, enc), timeout
+    if enc != "libx264":
+        yield _ffmpeg_transcode_cmd(src, dst, "libx264"), timeout
+    ff = shutil.which("ffmpeg")
+    base = [ff, "-y", "-err_detect", "ignore_err",
+            "-fflags", "+genpts+discardcorrupt", "-i", src]
+    # 备用 1：去掉音频（监控音频常缺失/损坏，避免 AAC 编码拖垮整个转码）
+    yield (base + _encoder_args("libx264") + ["-an", "-r", "20", "-pix_fmt", "yuv420p",
+                                              "-movflags", "+faststart", dst], min(timeout, 420))
+    # 备用 2：更保守的容错参数（放宽错误率、低帧率、整理时间戳）
+    yield ([ff, "-y", "-err_detect", "ignore_err", "-fflags", "+genpts+discardcorrupt",
+            "-max_error_rate", "1", "-i", src,
+            *_encoder_args("libx264"), "-an", "-r", "15", "-pix_fmt", "yuv420p",
+            "-avoid_negative_ts", "make_zero", "-max_muxing_queue_size", "1024",
+            "-movflags", "+faststart", dst], min(timeout, 420))
+
+
+def _run_transcode(src, dst, timeout=600):
+    """依次尝试多套转码参数；返回最佳结果并附带 detail / encoder 属性。
+
+    若所有尝试都非零退出，但其中某次已解出可播 H.264 片段，则保留该片段，
+    交给调用方降级使用（稍后从云端重新下载完整文件修复）。
+    """
+    last = None
+    best = None      # (size, completed_process)
+    best_path = dst + ".best.mp4"
+    for cmd, to in _transcode_variants(src, dst, timeout):
         _safe_remove(dst)
-        r = subprocess.run(_ffmpeg_transcode_cmd(src, dst, "libx264"),
-                           capture_output=True, text=True, errors="replace", timeout=timeout)
-    return r
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True,
+                               errors="replace", timeout=to)
+        except subprocess.TimeoutExpired:
+            _safe_remove(best_path)
+            raise
+        used = cmd[cmd.index("-c:v") + 1] if "-c:v" in cmd else "unknown"
+        r.detail = _ffmpeg_error_detail(r.stderr)
+        r.encoder = used
+        last = r
+        if (r.returncode == 0 and os.path.isfile(dst)
+                and os.path.getsize(dst) >= 4096 and browser_playable(dst)):
+            _safe_remove(best_path)
+            return r
+        if os.path.isfile(dst) and os.path.getsize(dst) >= 4096 and browser_playable(dst):
+            size = os.path.getsize(dst)
+            if best is None or size > best[0]:
+                _safe_remove(best_path)
+                try:
+                    shutil.copyfile(dst, best_path)
+                    best = (size, r)
+                except OSError:
+                    pass
+        if r.returncode != 0 and used in ("h264_nvenc", "h264_qsv", "h264_videotoolbox"):
+            _HW_BLACKLIST.add(used)
+            pick_encoder(refresh=True)
+    if best:
+        _safe_remove(dst)
+        try:
+            os.replace(best_path, dst)
+            return best[1]
+        except OSError:
+            _safe_remove(best_path)
+    return last
 
 
 def _decode_ok(path):
@@ -288,16 +367,15 @@ def ensure_web_playable(rel):
             # 源文件数据部分损坏（如云端下载中断）：只要解出了可播放的 H.264
             # 片段就降级接受，而不是直接报错
             if (os.path.isfile(tmp) and os.path.getsize(tmp) > 4096
-                    and probe_codec(tmp) == "h264"):
+                    and browser_playable(tmp)):
                 degraded = True
             else:
                 _safe_remove(tmp)
-                tail = "\n".join((r.stderr or "").strip().splitlines()[-3:])
                 raise PlaybackError("录像转码失败（源文件数据可能已损坏，建议重新下载）: "
-                                    + (tail or ("ffmpeg 退出码 %s" % r.returncode)))
-        if probe_codec(tmp) != "h264":
+                                    + (r.detail or ("ffmpeg 退出码 %s" % r.returncode)))
+        if not (os.path.isfile(tmp) and os.path.getsize(tmp) >= 4096 and browser_playable(tmp)):
             _safe_remove(tmp)
-            raise PlaybackError("录像转码输出异常，未能生成 H.264 文件")
+            raise PlaybackError("录像转码输出异常: " + (r.detail or "未能生成可播的 H.264 文件"))
         try:
             os.chmod(tmp, 0o644)
             os.replace(tmp, cache)
@@ -346,17 +424,23 @@ def transcode_saved_video(rel, force=False):
         return {"status": "failed", "reason": "未安装 ffmpeg"}
 
     tmp = src + f".transcode_{int(time.time() * 1000)}.mp4"
+    degraded = False
+    degrade_detail = ""
     try:
         with TRANSCODE_LOCK:
             # 双重检查：并发任务可能已经转好
             if not force and browser_playable(src):
                 return {"status": "skipped", "reason": "已是浏览器可播格式"}
             r = _run_transcode(src, tmp, timeout=600)
-            if r.returncode != 0 or os.path.getsize(tmp) < 4096 or not browser_playable(tmp):
-                tail = "\n".join((r.stderr or "").strip().splitlines()[-3:])
-                raise RuntimeError("转码输出异常: " + (tail or ("ffmpeg 退出码 %s" % r.returncode)))
-            if not _decode_ok(tmp):
-                raise RuntimeError("转码输出解码校验失败")
+            usable = (os.path.isfile(tmp) and os.path.getsize(tmp) >= 4096
+                      and browser_playable(tmp))
+            if not usable:
+                raise RuntimeError("转码输出异常: "
+                                   + (r.detail or ("ffmpeg 退出码 %s" % r.returncode)))
+            # 源片部分损坏时 ffmpeg 可能返回非零，但只要解出了可播 H.264 就先保存，
+            # 再后台从云端重新下载完整文件修复，避免整个录像不可用
+            degraded = r.returncode != 0 or not _decode_ok(tmp)
+            degrade_detail = r.detail if r.returncode != 0 else "输出解码校验未完全通过"
             try:
                 os.chmod(tmp, 0o644)
                 os.replace(tmp, src)
@@ -369,8 +453,15 @@ def transcode_saved_video(rel, force=False):
         if d:
             fields["duration"] = d
         meta_set(rel, **fields)
-        slog("transcode", rel, True, f"已转为 H.264（{(info[0] or '未知').upper()} → h264）")
-        return {"status": "converted", "from": info[0], "size": fields["size"]}
+        slog("transcode", rel, True,
+             f"已转为 H.264（{(info[0] or '未知').upper()} → h264）"
+             + (" · 源文件部分损坏，已自动重下修复" if degraded else ""))
+        if degraded:
+            notify("warning", "录像转码降级",
+                   f"{rel} 源文件数据部分损坏，已保留可播放片段并尝试重新下载修复：{degrade_detail}")
+            threading.Thread(target=_auto_redownload, args=(rel,), daemon=True).start()
+        return {"status": "converted", "from": info[0], "size": fields["size"],
+                "degraded": degraded}
     except Exception as e:
         slog("transcode", rel, False, str(e)[:160])
         return {"status": "failed", "reason": str(e)[:160]}
@@ -391,8 +482,7 @@ def _auto_transcode_job(rel, done_cb=None):
     try:
         r = transcode_saved_video(rel)
         if r["status"] == "failed":
-            notify("warning", "录像自动转码失败",
-                   f"{rel}: {r['reason']}，播放时仍会按需转码")
+            notify("warning", "录像自动转码失败", f"{rel}: {r['reason']}")
     except Exception as e:
         notify("warning", "录像自动转码异常", f"{rel}: {str(e)[:120]}")
     _safe_done(rel, done_cb)
