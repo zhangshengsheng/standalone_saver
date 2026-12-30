@@ -332,6 +332,8 @@ def ai_engine_status():
             "cpu_threads": b["cpu_threads"], "probe_ms": b.get("probe_ms", 0),
             "reasons": b.get("reasons", []), "issues": res.issues("ai"),
             "ov_info": b.get("ov_info", {}),
+            "gpu_device": b.get("gpu_device", ""),
+            "dri_ready": bool(b.get("dri_ready")),
             "running": sum(1 for r in prog.snapshot("ai")["ai"]["running"]),
             "queued": sum(1 for r in prog.snapshot("ai")["ai"]["queued"])}
 

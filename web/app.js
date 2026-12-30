@@ -2503,7 +2503,7 @@ const AiView = {
             </span></div>
           <div class="ai-model-row"><span>GPU 设备节点（/dev/dri）</span>
             <span :style="{ color: st.engine && st.engine.dri_ready ? '#6ee7c2' : '#ffcf8a' }">
-              {{ st.engine && st.engine.dri_ready ? (st.engine.gpu_device || 'renderD128 已就绪') : '未映射（自动使用 CPU）' }}
+              {{ st.engine && (st.engine.dri_ready || st.engine.device === 'gpu') ? (st.engine.gpu_device || 'renderD128 已就绪') : '未映射（自动使用 CPU）' }}
             </span></div>
           <div v-if="!st.ready" style="margin:8px 0 4px">
             <el-button size="small" type="primary" :loading="st.downloading" @click="downloadModels">下载模型</el-button>
