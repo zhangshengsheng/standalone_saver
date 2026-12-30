@@ -750,10 +750,11 @@ def analyze_video(rel, progress_cb=None):
                     ok_c, cf = _face_clarity(img, frow, min_size=30)
                     pid, sim, is_match = _match_person(conn, feat)
                     if is_match and ok_c:
-                        rec = matched.setdefault(pid, [ts, ts, sim])
+                        rec = matched.setdefault(pid, [ts, ts, sim, []])
                         rec[0] = min(rec[0], ts)
                         rec[1] = max(rec[1], ts)
                         rec[2] = max(rec[2], sim)
+                        rec[3].append((feat, sim))
                         conn.execute(
                             "UPDATE persons SET updated_at=? WHERE id=?", (now, pid))
                     elif not is_match and ok_c:  # 模糊/过小面孔不入库，避免污染人脸库
@@ -834,9 +835,10 @@ def analyze_video(rel, progress_cb=None):
                     rec = matched[pid]
                     rec[0], rec[1] = min(rec[0], ts), max(rec[1], ts)
                     rec[2] = max(rec[2], sim)
+                    rec[3].append((feat, sim))
                 elif _add_sample(conn, pid, rel, ts, img, box, q, feat, now):
                     if _person_status(conn, pid) == "pending":
-                        matched[pid] = [ts, ts, max(sim, 0.0)]
+                        matched[pid] = [ts, ts, max(sim, 0.0), [(feat, sim)]]
             else:
                 # 勉强匹配：不自动挂样本、不记关联，转人工复核把关。
                 # 样本是身份的根基，宁可让用户点一次确认，也不挂错。
@@ -845,9 +847,10 @@ def analyze_video(rel, progress_cb=None):
             rel_pid, rel_sim = _match_pending_relaxed(conn, feat, thr)
             if rel_pid:  # 同一人不同角度 → 归并到已有待确认人员
                 if _add_sample(conn, rel_pid, rel, ts, img, box, q, feat, now):
-                    rec = matched.setdefault(rel_pid, [ts, ts, rel_sim])
+                    rec = matched.setdefault(rel_pid, [ts, ts, rel_sim, []])
                     rec[0], rec[1] = min(rec[0], ts), max(rec[1], ts)
                     rec[2] = max(rec[2], rel_sim)
+                    rec[3].append((feat, rel_sim))
             elif known_cnt:
                 c["review"] = True   # 库里有已知人员：人工确认，不自动建档
             else:  # 库里还没有已知人员：按簇自动建档（一簇=一人）
@@ -855,7 +858,26 @@ def analyze_video(rel, progress_cb=None):
                     "INSERT INTO persons(name,status,created_at,updated_at) VALUES(?,?,?,?)",
                     (f"待确认人员_{now}", "pending", now, now)).lastrowid
                 _add_sample(conn, pid, rel, ts, img, box, q, feat, now)
-                matched[pid] = [ts, ts, sim if sim > 0 else 0.0]
+                matched[pid] = [ts, ts, sim if sim > 0 else 0.0, [(feat, max(sim, 0.0))]]
+
+    # 视频级二次确认：单帧相似度可能随机碰线（糊脸/侧脸的特征噪声），
+    # 把该人员相似度最高的前 3 帧特征求均值再与样本均值比对一次；
+    # 只有一帧支持时要求更高置信（thr+0.06）才保留。不过线 → 取消关联。
+    confirmed = {}
+    for pid, (fs, ls, cf, feats) in matched.items():
+        ok, sim2 = True, cf
+        mem = _person_mean_emb(conn, pid)
+        if mem is not None and feats:
+            top = sorted(feats, key=lambda x: -x[1])[:3]
+            mean = np.mean([f for f, _ in top], axis=0)
+            if len(mem) == len(mean):
+                denom = float(np.linalg.norm(mean) * np.linalg.norm(mem))
+                sim2 = float(np.dot(mean, mem) / denom) if denom else 0.0
+                ok = sim2 >= max(0.30, thr * 0.88)
+        if ok and len(feats) == 1 and cf < thr + 0.06:
+            ok = False  # 单帧弱证据不可靠
+        if ok:
+            confirmed[pid] = (fs, ls, max(cf, sim2))
 
     new_reviews = 0
     for c in clusters:
@@ -872,7 +894,7 @@ def analyze_video(rel, progress_cb=None):
              c["feat"].astype(np.float32).tobytes(),
              json.dumps(cands, ensure_ascii=False), "pending", now))
         new_reviews += 1
-    for pid, (fs, ls, cf) in matched.items():
+    for pid, (fs, ls, cf) in confirmed.items():
         conn.execute(
             """INSERT INTO video_person(video_rel,person_id,confidence,match_type,
                first_seen,last_seen) VALUES(?,?,?,?,?,?)""",
@@ -891,10 +913,10 @@ def analyze_video(rel, progress_cb=None):
                 """INSERT INTO video_person(video_rel,person_id,confidence,match_type,
                    first_seen,last_seen) VALUES(?,?,1.0,'sample',0,0)""", (rel, pid2))
 
-    pcount = len(matched)
+    pcount = len(confirmed)
     if pcount:
         cat = "MULTIPLE" if pcount > 1 else "UNKNOWN"
-        known = [_person_status(conn, p) == "known" for p in matched]
+        known = [_person_status(conn, p) == "known" for p in confirmed]
         if all(known):
             cat = "KNOWN"
         elif any(known):
