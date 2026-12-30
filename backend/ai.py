@@ -347,8 +347,17 @@ def human_log(msg):
 # ---------------- 数据库 ----------------
 
 def db():
-    conn = sqlite3.connect(DB_FILE)
+    """打开数据库连接。
+    WAL 模式：读写不互斥、并发写自动排队（配合 busy_timeout），
+    批量分析多 worker 并行写库时不再抛 database is locked。"""
+    conn = sqlite3.connect(DB_FILE, timeout=30)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+    except sqlite3.Error:
+        pass
     return conn
 
 
