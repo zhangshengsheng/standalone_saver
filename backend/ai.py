@@ -959,6 +959,27 @@ def analyze_video(rel, progress_cb=None):
     # 挂到本人头上——挂错的样本会污染均值向量，让后续匹配滚雪球式恶化
     auto_thr = max(thr + 0.10, _AUTO_THR_MIN)
 
+    # 先做纯 CPU/文件 IO 的聚类与快照生成，再进入写事务——
+    # JPEG 编码与磁盘写放在写锁内会拖长事务（>30s 引发锁库失败）
+    clusters = []
+    for feat, ts, q, box, img in unknown_feats:
+        best = None
+        for c in clusters:
+            d = np.linalg.norm(feat) * np.linalg.norm(c["feat"])
+            sim = float(np.dot(feat, c["feat"]) / d) if d else -1.0
+            if sim >= _CLUSTER_THR and (best is None or sim > best[1]):
+                best = (c, sim)
+        if best is not None:
+            c = best[0]
+            c["members"].append((feat, ts, q, box, img))
+            if q > c["q"]:
+                c.update(feat=feat, ts=ts, q=q, box=box, img=img)
+        else:
+            clusters.append({"feat": feat, "ts": ts, "q": q, "box": box,
+                             "img": img, "review": False})
+    for c in clusters:  # 代表帧快照在写事务外生成
+        c["snap"] = _save_face_snapshot(c["img"], c["box"]) or ""
+
     # 重分析时以本次结果为准：清掉该视频的旧关联、自动样本与未处理确认条目。
     # 人工确认入库的样本（verified=1）是持久资产，一律保留——只清自动产物，
     # 重分析后按剩余样本补回关联
@@ -980,23 +1001,7 @@ def analyze_video(rel, progress_cb=None):
         """DELETE FROM video_person WHERE person_id NOT IN
            (SELECT id FROM persons WHERE merged_into IS NULL)""")
 
-    clusters = []
-    for feat, ts, q, box, img in unknown_feats:
-        best = None
-        for c in clusters:
-            d = np.linalg.norm(feat) * np.linalg.norm(c["feat"])
-            sim = float(np.dot(feat, c["feat"]) / d) if d else -1.0
-            if sim >= _CLUSTER_THR and (best is None or sim > best[1]):
-                best = (c, sim)
-        if best is not None:
-            c = best[0]
-            c["members"].append((feat, ts, q, box, img))
-            if q > c["q"]:
-                c.update(feat=feat, ts=ts, q=q, box=box, img=img)
-        else:
-            clusters.append({"feat": feat, "ts": ts, "q": q, "box": box,
-                             "img": img, "review": False})
-
+    used_snaps = set()  # 已入库/已入审查的快照；其余预生成文件最后清理
     for c in clusters:
         feat, ts, q, box, img = c["feat"], c["ts"], c["q"], c["box"], c["img"]
         pid, sim, is_match = _match_person(conn, feat)
@@ -1008,7 +1013,9 @@ def analyze_video(rel, progress_cb=None):
                     rec[0], rec[1] = min(rec[0], ts), max(rec[1], ts)
                     rec[2] = max(rec[2], sim)
                     rec[3].append((feat, sim))
-                elif _add_sample(conn, pid, rel, ts, img, box, q, feat, now):
+                elif _add_sample(conn, pid, rel, ts, img, box, q, feat, now,
+                                 snap=c["snap"]):
+                    used_snaps.add(c["snap"])
                     if _person_status(conn, pid) == "pending":
                         matched[pid] = [ts, ts, max(sim, 0.0), [(feat, sim)]]
             else:
@@ -1018,7 +1025,9 @@ def analyze_video(rel, progress_cb=None):
         else:
             rel_pid, rel_sim = _match_pending_relaxed(conn, feat, thr)
             if rel_pid:  # 同一人不同角度 → 归并到已有待确认人员
-                if _add_sample(conn, rel_pid, rel, ts, img, box, q, feat, now):
+                if _add_sample(conn, rel_pid, rel, ts, img, box, q, feat, now,
+                               snap=c["snap"]):
+                    used_snaps.add(c["snap"])
                     rec = matched.setdefault(rel_pid, [ts, ts, rel_sim, []])
                     rec[0], rec[1] = min(rec[0], ts), max(rec[1], ts)
                     rec[2] = max(rec[2], rel_sim)
@@ -1029,7 +1038,8 @@ def analyze_video(rel, progress_cb=None):
                 pid = conn.execute(
                     "INSERT INTO persons(name,status,created_at,updated_at) VALUES(?,?,?,?)",
                     (f"待确认人员_{now}", "pending", now, now)).lastrowid
-                _add_sample(conn, pid, rel, ts, img, box, q, feat, now)
+                _add_sample(conn, pid, rel, ts, img, box, q, feat, now, snap=c["snap"])
+                used_snaps.add(c["snap"])
                 matched[pid] = [ts, ts, sim if sim > 0 else 0.0, [(feat, max(sim, 0.0))]]
 
     # 视频级二次确认：单帧相似度可能随机碰线（糊脸/侧脸的特征噪声），
@@ -1058,7 +1068,8 @@ def analyze_video(rel, progress_cb=None):
         cands = _top_candidates(conn, c["feat"], briefs)
         if not cands:
             continue
-        snap = _save_face_snapshot(c["img"], c["box"]) or ""
+        snap = c["snap"]  # 快照已在写事务外生成
+        used_snaps.add(snap)
         conn.execute(
             """INSERT INTO face_reviews(video_rel,ts,snapshot,quality,embedding,
                candidates,status,created_at) VALUES(?,?,?,?,?,?,?,?)""",
@@ -1100,6 +1111,12 @@ def analyze_video(rel, progress_cb=None):
     for _pid in touched_pids:  # 循环阶段只读不写，写锁集中在收尾短事务里
         conn.execute("UPDATE persons SET updated_at=? WHERE id=?", (now, _pid))
     conn.commit()
+    for c in clusters:  # 清理预生成但未使用的快照文件
+        if c["snap"] and c["snap"] not in used_snaps:
+            try:
+                os.remove(c["snap"])
+            except OSError:
+                pass
     _mark(rel, cat, pcount, face_hits, frames, "", duration or 0)
     if new_reviews:
         try:
@@ -1126,8 +1143,10 @@ def _person_status(conn, pid):
     return r["status"] if r else ""
 
 
-def _add_sample(conn, pid, rel, ts, img, box, quality, feat, now):
-    snap = _save_face_snapshot(img, box) or ""
+def _add_sample(conn, pid, rel, ts, img, box, quality, feat, now, snap=None):
+    """样本入库。snap 为预生成的快照路径（写事务外生成），None 则现场生成。"""
+    if snap is None:
+        snap = _save_face_snapshot(img, box) or ""
     conn.execute(
         """INSERT INTO face_samples(person_id,video_rel,ts,snapshot,quality,
            embedding,model_version,created_at)
