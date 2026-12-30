@@ -364,9 +364,14 @@ def db():
 def init_db():
     conn = db()
     try:  # WAL 在启动时无竞争地设置一次并持久化；运行中再设可能因锁繁忙静默失败
-        conn.execute("PRAGMA journal_mode=WAL")
-    except sqlite3.Error:
-        pass
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        if str(mode).lower() != "wal":
+            mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+        print(f"[DB] journal_mode={mode}", flush=True)
+        if str(mode).lower() != "wal":
+            print("[DB-WARNING] WAL 未生效（可能是存储文件系统不支持），并发写可能锁库", flush=True)
+    except sqlite3.Error as e:
+        print(f"[DB-WARNING] WAL 设置失败: {e}", flush=True)
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS persons(
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1000,6 +1005,7 @@ def analyze_video(rel, progress_cb=None):
     conn.execute(
         """DELETE FROM video_person WHERE person_id NOT IN
            (SELECT id FROM persons WHERE merged_into IS NULL)""")
+    conn.commit()  # 清理立即落库：写事务不跨过下方的匹配/聚类写循环
 
     used_snaps = set()  # 已入库/已入审查的快照；其余预生成文件最后清理
     for c in clusters:
