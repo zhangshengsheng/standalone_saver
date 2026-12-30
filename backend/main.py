@@ -16,7 +16,7 @@ from starlette.background import BackgroundTask
 from . import ai as aimod, auth, cloud as cloudsvc, media, progress as prog, resources as res
 from .config import APP_DIR, CONF, conf_update, ensure_dirs
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.5.1"
 WEB_DIR = os.path.join(APP_DIR, "web")
 
 app = FastAPI(title="智能锁视频监控中心", version=APP_VERSION, docs_url="/api/docs")
@@ -688,6 +688,55 @@ def battery_status():
 @app.post("/api/battery/check", dependencies=[Depends(authed)])
 def battery_check():
     return {"alerts": cloudsvc.check_battery_alert()}
+
+
+# ---------------- GPU 核显状态 ----------------
+
+def _gpu_sysfs():
+    """读取 Intel 核显运行状态（sysfs）。
+    占用率为近似估算：GPU 空闲自动降频、满载趋近最大频率，
+    当前频率/最大频率可作「是否在干活」的活跃度指示；
+    显存来自 mem_info_vram_*（内核较新时才有）。"""
+    import glob as _glob
+    card = None
+    for c in sorted(_glob.glob("/sys/class/drm/card*")):
+        if os.path.isdir(os.path.join(c, "gt")) or \
+                os.path.isfile(os.path.join(c, "gt_cur_freq_mhz")):
+            card = c
+            break
+    if not card:
+        return {"available": False, "reason": "未找到 GPU sysfs 节点"}
+    freq = mx = 0
+    for base in (os.path.join(card, "gt", "gt0"), card):
+        try:
+            f = int((open(os.path.join(base, "cur_freq_mhz")).read() or "0").strip() or 0)
+            m = int((open(os.path.join(base, "max_freq_mhz")).read() or "0").strip() or 0)
+            if m > 0:
+                freq, mx = f, m
+                break
+        except (OSError, ValueError):
+            continue
+    if mx <= 0:
+        return {"available": False, "reason": "sysfs 无 GPU 频率信息"}
+    vram_u = vram_t = 0
+    dev = os.path.join(card, "device")
+    try:
+        vram_u = int((open(os.path.join(dev, "mem_info_vram_used")).read() or "0").strip() or 0)
+        vram_t = int((open(os.path.join(dev, "mem_info_vram_total")).read() or "0").strip() or 0)
+    except (OSError, ValueError):
+        pass
+    try:
+        dev_id = (open(os.path.join(dev, "device")).read() or "").strip()
+    except OSError:
+        dev_id = ""
+    return {"available": True, "freq_mhz": freq, "max_mhz": mx,
+            "load": min(100, round(freq / mx * 100)),
+            "vram_used": vram_u, "vram_total": vram_t, "device_id": dev_id}
+
+
+@app.get("/api/gpu", dependencies=[Depends(authed)])
+def gpu_status():
+    return _gpu_sysfs()
 
 
 # ---------------- 小米云 ----------------

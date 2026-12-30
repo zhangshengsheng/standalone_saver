@@ -322,7 +322,13 @@ const DashboardView = {
     const data = ref(null);
     const loading = ref(true);
     const chartEl = ref(null);
+    const gpu = ref(null);
     let chart = null;
+    let gpuTimer = null;
+
+    async function loadGpu() {
+      try { gpu.value = await api('/api/gpu'); } catch (e) { /* GPU 面板静默失败 */ }
+    }
 
     async function load() {
       loading.value = true;
@@ -370,8 +376,8 @@ const DashboardView = {
     }
     function resize() { if (chart) chart.resize(); }
     function go(p) { location.hash = p; }
-    onMounted(() => { load(); window.addEventListener('resize', resize); });
-    onUnmounted(() => { window.removeEventListener('resize', resize); if (chart) chart.dispose(); });
+    onMounted(() => { load(); loadGpu(); gpuTimer = setInterval(loadGpu, 5000); window.addEventListener('resize', resize); });
+    onUnmounted(() => { window.removeEventListener('resize', resize); if (chart) chart.dispose(); if (gpuTimer) clearInterval(gpuTimer); });
     watch(() => store.rev, load);
 
     const devicePill = computed(() => {
@@ -379,7 +385,7 @@ const DashboardView = {
       if (!d || d.online === null) return { cls: '', text: '设备状态未知' };
       return d.online ? { cls: 'ok', text: '设备在线' } : { cls: 'bad', text: '设备离线' };
     });
-    return { data, loading, chartEl, load, store, devicePill, fmtSize, fmtDuration, catIcon, catLabel, fmtUptime, openPlayer,
+    return { data, loading, chartEl, gpu, load, store, devicePill, fmtSize, fmtDuration, catIcon, catLabel, fmtUptime, openPlayer,
              batClass, batText, fmtClock, go };
   },
   template: `
@@ -503,6 +509,21 @@ const DashboardView = {
           <div class="status-pills" style="margin-top:14px">
             <span class="pill" :class="'ok'"><i class="led"></i>录像服务{{ data.recording.status }}</span>
             <span class="pill" :class="data.recording.daemon ? 'ok' : ''"><i class="led"></i>自动保存{{ data.recording.daemon ? '运行中' : '已停止' }}</span>
+          </div>
+        </div>
+
+        <div class="panel panel-pad" v-if="gpu">
+          <div class="panel-title"><span class="bar"></span>GPU 核显<span class="extra" v-if="gpu.available">{{ gpu.freq_mhz }} / {{ gpu.max_mhz }} MHz</span></div>
+          <template v-if="gpu.available">
+            <div class="mini-bar" style="height:8px;margin-top:8px"><i :style="{ width: gpu.load + '%' }"></i></div>
+            <div style="display:flex;justify-content:space-between;font-size:12px;color:#6b7994;margin-top:6px">
+              <span>占用估算 {{ gpu.load }}%</span>
+              <span v-if="gpu.vram_total">显存 {{ Math.round(gpu.vram_used/1048576) }} / {{ Math.round(gpu.vram_total/1048576) }} MB</span>
+            </div>
+          </template>
+          <div v-else style="font-size:13px;color:#6b7994;padding:4px 0">{{ gpu.reason || '未检测到核显' }}</div>
+          <div class="status-pills" style="margin-top:12px">
+            <span class="pill" :class="gpu.available && gpu.load > 60 ? 'ok' : ''"><i class="led"></i>{{ gpu.available ? '空闲降频 · 转码/AI 任务时趋近满频' : '转码与 AI 将回退 CPU' }}</span>
           </div>
         </div>
 
