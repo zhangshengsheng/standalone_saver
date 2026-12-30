@@ -494,10 +494,15 @@ def _detectors():
 
 
 def _hog():
+    """人体检测器。OpenCV 5.x 已把 HOGDescriptor 移出主模块，缺失时返回 None
+    并跳过人体检测（人脸识别不受影响）。"""
     cv2 = _cv2()
-    hog = cv2.HOGDescriptor()
-    hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
-    return hog
+    try:
+        hog = cv2.HOGDescriptor()
+        hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+        return hog
+    except (AttributeError, cv2.error):
+        return None
 
 
 # ---------------- 抽帧 ----------------
@@ -630,13 +635,15 @@ def analyze_video(rel, progress_cb=None):
             if img is None:
                 continue
             ts = i / max(1.0, frames / (duration or frames))
-            # 人体检测（HOG）
-            try:
-                rects, _w = det["hog"].detectMultiScale(img, winStride=(8, 8), scale=1.05)
-                if len(rects):
-                    person_hits += 1
-            except Exception:
-                pass
+            # 人体检测（HOG，后端缺失时跳过）
+            hog = det.get("hog")
+            if hog is not None:
+                try:
+                    rects, _w = hog.detectMultiScale(img, winStride=(8, 8), scale=1.05)
+                    if len(rects):
+                        person_hits += 1
+                except Exception:
+                    pass
             # 人脸检测（OpenVINO GPU 或 OpenCV）
             if det["engine"] == "ov":
                 faces = det["ov"].detect(img)
@@ -1016,9 +1023,13 @@ def _worker_loop():
             prog.finish("ai", rel, "failed", "用户取消")
         except Exception as e:
             detail = f"{type(e).__name__}: {str(e)[:220]}"
-            if b.get("device") == "gpu":
+            # 只有推理链路本身的错误（cv2/OpenVINO）才按 GPU 问题处理；
+            # AttributeError 等代码级错误与 GPU 无关，不误报、不重置引擎
+            gpu_related = isinstance(e, getattr(_cv2(), "error", ())) or \
+                "openvino" in type(e).__module__.lower()
+            if b.get("device") == "gpu" and gpu_related:
                 res.record_issue("ai", "ai_gpu_runtime",
-                                 "AI 推理运行中 GPU 调用异常，已切换 CPU 重试",
+                                 "AI 推理运行中 GPU 调用异常，已自动刷新后端",
                                  f"后端 {b['label']} 分析 {rel} 时报错",
                                  detail=detail,
                                  hint="已自动刷新后端探测；若持续失败请检查 /dev/dri 或改用 CPU 后端",
