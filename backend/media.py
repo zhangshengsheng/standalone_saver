@@ -11,6 +11,7 @@ import time
 import urllib.parse
 
 from .config import CONF, LOCK, runtime_load, runtime_save
+from . import resources as res
 
 META_NAME = ".meta.json"
 THUMB_SUBDIR = ".thumbs"
@@ -120,6 +121,64 @@ def needs_transcode(rel_or_path):
 
 _HW_ENCODER = None          # 缓存探测到的编码器名
 _HW_BLACKLIST = set()       # 实测不可用的硬件编码器，避免反复踩坑
+_TRANSCODE_SEM = None       # 转码并发槽位（配置可变）
+_SEM_VALUE = 0
+
+
+def _transcode_mode():
+    m = str(CONF.get("transcode_mode") or "auto").lower()
+    return "cpu" if m == "software" else m   # 兼容旧配置值 software
+
+
+def _encoder_threads():
+    try:
+        return max(1, min(16, int(CONF.get("transcode_cpu_threads") or 2)))
+    except (TypeError, ValueError):
+        return 2
+
+
+def _thread_args():
+    n = _encoder_threads()
+    return ["-threads", str(n), "-filter_threads", str(n)]
+
+
+def sync_workers():
+    """系统设置保存后调用，即时调整转码并发数。"""
+    global _TRANSCODE_SEM, _SEM_VALUE
+    with TRANSCODE_LOCK:
+        try:
+            n = max(1, min(8, int(CONF.get("transcode_workers") or 2)))
+        except (TypeError, ValueError):
+            n = 2
+        if _TRANSCODE_SEM is None or n != _SEM_VALUE:
+            _TRANSCODE_SEM = threading.Semaphore(n)
+            _SEM_VALUE = n
+
+
+def _sem():
+    sync_workers()
+    return _TRANSCODE_SEM
+
+
+def encoder_device(name=None):
+    """返回编码器运行所在设备：gpu / cpu。"""
+    name = name or pick_encoder()
+    return "gpu" if name in ("h264_nvenc", "h264_qsv", "h264_videotoolbox") else "cpu"
+
+
+def engine_status():
+    """当前转码引擎与 CPU/GPU 分工状态（供前端展示）。"""
+    enc = pick_encoder()
+    mode = _transcode_mode()
+    return {
+        "mode": mode,
+        "encoder": enc,
+        "device": encoder_device(enc),
+        "fallback": mode == "gpu" and encoder_device(enc) == "cpu",
+        "workers": max(1, min(8, int(CONF.get("transcode_workers") or 2))),
+        "cpu_threads": _encoder_threads(),
+        "devices": res.gpu_devices(),
+    }
 
 
 def _hw_encoder_candidates():
@@ -139,13 +198,16 @@ def _encoder_args(name):
 
 
 def pick_encoder(refresh=False):
-    """探测可用的 H.264 编码器：有 GPU 用硬件加速，否则回退 libx264。
+    """按 transcode_mode 选择编码器：auto 优先 GPU，gpu 仅硬件，cpu 仅 libx264。
 
     不仅看 ffmpeg -encoders 是否编译支持，还会用极短测试片实测驱动是否真的可用。
     """
     global _HW_ENCODER
-    if CONF.get("transcode_mode") == "software":
+    mode = _transcode_mode()
+    if mode == "cpu":
         return "libx264"
+    if mode == "gpu" and _HW_ENCODER and encoder_device(_HW_ENCODER) == "cpu":
+        _HW_ENCODER = None
     if _HW_ENCODER is not None and not refresh:
         return _HW_ENCODER
     ff = shutil.which("ffmpeg")
@@ -176,11 +238,12 @@ def pick_encoder(refresh=False):
 
 def _ffmpeg_transcode_cmd(src, dst, encoder=None):
     return [
-        shutil.which("ffmpeg"), "-y",
+        shutil.which("ffmpeg"), "-y", "-nostats", "-progress", "pipe:1",
         "-err_detect", "ignore_err",   # 容忍损坏的 NAL 单元，尽力解出可用画面
         "-fflags", "+genpts+discardcorrupt",
         "-i", src,
         *_encoder_args(encoder or pick_encoder()),
+        *_thread_args(),
         "-r", "20",                    # 固定帧率，避免浮动帧率导致解析失败
         "-pix_fmt", "yuv420p",         # 浏览器硬解唯一可靠格式
         "-c:a", "aac", "-b:a", "64k", "-ac", "1",
@@ -212,44 +275,126 @@ def _ffmpeg_error_detail(stderr, max_lines=3):
     return "；".join(x[-180:] for x in picked)[:320] or "ffmpeg 未输出错误信息"
 
 
-def _transcode_variants(src, dst, timeout=600):
-    """按可靠性依次给出转码方案：首选 → 软件编码 → 无音频 → 保守容错。
+def _transcode_variants(src, dst, timeout=600, rel=None, duration=0):
+    """按可靠性与转码模式给出方案：首选 →（auto 时软件回退）→ 无音频 → 保守容错。
 
-    小米云录像偶有损坏的体积/音频包，ffmpeg 5.x 遇到坏包可能直接
-    Conversion failed；去掉音频或放宽解码容错通常能救回可播放画面。
+    gpu 模式只用硬件编码；cpu 模式只用 libx264；auto 模式硬件失败回退软件。
+    小米云录像偶有损坏的包，去掉音频或放宽解码容错常能救回可播放画面。
     """
+    mode = _transcode_mode()
     enc = pick_encoder()
-    yield _ffmpeg_transcode_cmd(src, dst, enc), timeout
-    if enc != "libx264":
-        yield _ffmpeg_transcode_cmd(src, dst, "libx264"), timeout
+    eargs = _encoder_args(enc)
     ff = shutil.which("ffmpeg")
-    base = [ff, "-y", "-err_detect", "ignore_err",
-            "-fflags", "+genpts+discardcorrupt", "-i", src]
-    # 备用 1：去掉音频（监控音频常缺失/损坏，避免 AAC 编码拖垮整个转码）
-    yield (base + _encoder_args("libx264") + ["-an", "-r", "20", "-pix_fmt", "yuv420p",
-                                              "-movflags", "+faststart", dst], min(timeout, 420))
-    # 备用 2：更保守的容错参数（放宽错误率、低帧率、整理时间戳）
-    yield ([ff, "-y", "-err_detect", "ignore_err", "-fflags", "+genpts+discardcorrupt",
-            "-max_error_rate", "1", "-i", src,
-            *_encoder_args("libx264"), "-an", "-r", "15", "-pix_fmt", "yuv420p",
-            "-avoid_negative_ts", "make_zero", "-max_muxing_queue_size", "1024",
-            "-movflags", "+faststart", dst], min(timeout, 420))
+    base = [ff, "-y", "-nostats", "-progress", "pipe:1",
+            "-err_detect", "ignore_err", "-fflags", "+genpts+discardcorrupt", "-i", src]
+    audio = ["-c:a", "aac", "-b:a", "64k", "-ac", "1"]
+
+    def make(encoder_args, extra, to, prefix=base):
+        return (prefix + encoder_args + _thread_args() + ["-r", "20", "-pix_fmt", "yuv420p"]
+                + extra + ["-movflags", "+faststart", dst], to)
+
+    yield make(eargs, audio, timeout)
+    if mode == "auto" and enc != "libx264":
+        yield make(_encoder_args("libx264"), audio, timeout)
+    fall = eargs if (mode == "gpu" and enc != "libx264") else _encoder_args("libx264")
+    yield make(fall, ["-an"], min(timeout, 420))
+    conservative = [ff, "-y", "-nostats", "-progress", "pipe:1", "-err_detect", "ignore_err",
+                    "-fflags", "+genpts+discardcorrupt", "-max_error_rate", "1", "-i", src]
+    yield (conservative + fall + _thread_args() +
+           ["-an", "-r", "15", "-pix_fmt", "yuv420p", "-avoid_negative_ts", "make_zero",
+            "-max_muxing_queue_size", "1024", "-movflags", "+faststart", dst],
+           min(timeout, 420))
 
 
-def _run_transcode(src, dst, timeout=600):
+def _run_ffmpeg_progress(cmd, rel=None, duration=0, timeout=600):
+    """运行 ffmpeg，stderr 收集诊断信息，stdout 的 -progress 实时更新进度。"""
+    from . import progress as prog
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, errors="replace")
+    err_lines = []
+
+    def read_err():
+        try:
+            for line in p.stderr:
+                err_lines.append(line)
+        finally:
+            try:
+                p.stderr.close()
+            except Exception:
+                pass
+
+    def read_out():
+        try:
+            for line in p.stdout:
+                if rel and duration and line.startswith("out_time="):
+                    val = line.split("=", 1)[1].strip()
+                    parts = val.split(":")
+                    if len(parts) == 3:
+                        try:
+                            sec = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+                            pct = min(98, max(1, int(sec / duration * 100)))
+                            prog.update("transcode", rel, pct,
+                                        stage=f"转码中 {int(sec)}s / {int(duration)}s")
+                        except (ValueError, ZeroDivisionError):
+                            pass
+        finally:
+            try:
+                p.stdout.close()
+            except Exception:
+                pass
+
+    te = threading.Thread(target=read_err, daemon=True)
+    to = threading.Thread(target=read_out, daemon=True)
+    te.start()
+    to.start()
+    start = time.time()
+    while p.poll() is None:
+        if rel and prog.is_cancelled(rel):
+            try:
+                p.terminate()
+            except Exception:
+                pass
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+                p.wait()
+            te.join(timeout=2)
+            to.join(timeout=2)
+            raise InterruptedError("任务已取消")
+        if time.time() - start > timeout:
+            try:
+                p.kill()
+            except Exception:
+                pass
+            p.wait()
+            te.join(timeout=2)
+            to.join(timeout=2)
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        time.sleep(0.4)
+    rc = p.returncode
+    te.join(timeout=5)
+    to.join(timeout=5)
+    return subprocess.CompletedProcess(cmd, rc, "", "".join(err_lines))
+
+
+def _run_transcode(src, dst, timeout=600, rel=None):
     """依次尝试多套转码参数；返回最佳结果并附带 detail / encoder 属性。
 
     若所有尝试都非零退出，但其中某次已解出可播 H.264 片段，则保留该片段，
     交给调用方降级使用（稍后从云端重新下载完整文件修复）。
     """
+    duration = probe_duration(src) or 0
     last = None
     best = None      # (size, completed_process)
     best_path = dst + ".best.mp4"
-    for cmd, to in _transcode_variants(src, dst, timeout):
+    for cmd, to in _transcode_variants(src, dst, timeout, rel, duration):
         _safe_remove(dst)
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True,
-                               errors="replace", timeout=to)
+            r = _run_ffmpeg_progress(cmd, rel, duration, to)
         except subprocess.TimeoutExpired:
             _safe_remove(best_path)
             raise
@@ -346,7 +491,7 @@ def ensure_web_playable(rel):
 
     os.makedirs(os.path.dirname(cache), exist_ok=True)
     tmp = cache + "." + str(int(time.time() * 1000)) + ".part.mp4"
-    with TRANSCODE_LOCK:
+    with _sem():
         # 双重检查：并发请求时可能已被其它线程转好
         try:
             if (os.path.isfile(cache) and os.path.getsize(cache) > 0
@@ -405,12 +550,18 @@ def _auto_redownload(rel):
 def transcode_saved_video(rel, force=False):
     """把已保存录像转成浏览器可直接播放的 H.264 MP4，并原子替换原文件。
 
-    下载完成后后台调用，避免用户点开播放时才等待转码。
+    下载完成后后台调用，避免用户点开播放时才等待转码；受转码并发槽位控制，
+    全过程写入进度管理（排队中 / 进行中 / 已完成）。
     返回 {"status": "converted" | "skipped" | "failed", ...}。
     """
+    from . import progress as prog
     rel = rel.replace("\\", "/")
+    enc = pick_encoder()
+    dev = encoder_device(enc)
+    prog.register("transcode", rel, engine=enc, device=dev)
     src = safe_join(rel)
     if not os.path.isfile(src):
+        prog.finish("transcode", rel, "failed", "文件不存在")
         return {"status": "failed", "reason": "文件不存在"}
     info = probe_stream(src)
     if not force and browser_playable(src, info):
@@ -419,19 +570,33 @@ def transcode_saved_video(rel, force=False):
             d = probe_duration(src)
             if d and not (meta_load().get(rel) or {}).get("duration"):
                 meta_set(rel, duration=d, codec="h264")
+        prog.finish("transcode", rel, "skipped", "已是浏览器可播格式", enc, dev)
         return {"status": "skipped", "reason": "已是浏览器可播格式"}
     if not shutil.which("ffmpeg"):
+        prog.finish("transcode", rel, "failed", "未安装 ffmpeg", enc, dev)
         return {"status": "failed", "reason": "未安装 ffmpeg"}
 
     tmp = src + f".transcode_{int(time.time() * 1000)}.mp4"
     degraded = False
     degrade_detail = ""
     try:
-        with TRANSCODE_LOCK:
+        # 暂停与 CPU 动态限载：此时状态保持 queued，负载回落后继续
+        while prog.is_paused("transcode"):
+            time.sleep(0.6)
+        if prog.is_cancelled(rel):
+            raise InterruptedError("任务已取消")
+        res.wait_capacity(lambda: prog.is_paused("transcode"))
+        # 等待并发槽位：此时进度状态为 queued；获取后进入 running
+        with _sem():
+            prog.start("transcode", rel, engine=enc, device=dev, stage="启动转码")
             # 双重检查：并发任务可能已经转好
             if not force and browser_playable(src):
+                prog.finish("transcode", rel, "skipped", "已是浏览器可播格式", enc, dev)
                 return {"status": "skipped", "reason": "已是浏览器可播格式"}
-            r = _run_transcode(src, tmp, timeout=600)
+            r = _run_transcode(src, tmp, timeout=600, rel=rel)
+            used = getattr(r, "encoder", enc)
+            used_dev = encoder_device(used)
+            prog.update("transcode", rel, 96, stage="解码校验", engine=used, device=used_dev)
             usable = (os.path.isfile(tmp) and os.path.getsize(tmp) >= 4096
                       and browser_playable(tmp))
             if not usable:
@@ -441,11 +606,9 @@ def transcode_saved_video(rel, force=False):
             # 再后台从云端重新下载完整文件修复，避免整个录像不可用
             degraded = r.returncode != 0 or not _decode_ok(tmp)
             degrade_detail = r.detail if r.returncode != 0 else "输出解码校验未完全通过"
-            try:
+            with TRANSCODE_LOCK:
                 os.chmod(tmp, 0o644)
                 os.replace(tmp, src)
-            except OSError as e:
-                raise RuntimeError("替换原文件失败: " + str(e)[:120])
             tmp = None  # 已被 os.replace 接管
         drop_transcode_cache(rel)
         d = probe_duration(src)
@@ -454,18 +617,26 @@ def transcode_saved_video(rel, force=False):
             fields["duration"] = d
         meta_set(rel, **fields)
         slog("transcode", rel, True,
-             f"已转为 H.264（{(info[0] or '未知').upper()} → h264）"
+             f"已转为 H.264（{(info[0] or '未知').upper()} → h264 · {used}）"
              + (" · 源文件部分损坏，已自动重下修复" if degraded else ""))
+        prog.finish("transcode", rel, "degraded" if degraded else "done",
+                    degrade_detail if degraded else f"{used} · {used_dev.upper()}",
+                    used, used_dev)
         if degraded:
             notify("warning", "录像转码降级",
                    f"{rel} 源文件数据部分损坏，已保留可播放片段并尝试重新下载修复：{degrade_detail}")
             threading.Thread(target=_auto_redownload, args=(rel,), daemon=True).start()
         return {"status": "converted", "from": info[0], "size": fields["size"],
-                "degraded": degraded}
+                "degraded": degraded, "encoder": used}
+    except InterruptedError:
+        prog.finish("transcode", rel, "failed", "用户取消", enc, dev)
+        return {"status": "cancelled", "reason": "用户取消"}
     except Exception as e:
         slog("transcode", rel, False, str(e)[:160])
+        prog.finish("transcode", rel, "failed", str(e)[:180], enc, dev)
         return {"status": "failed", "reason": str(e)[:160]}
     finally:
+        prog.clear_cancel(rel)
         if tmp:
             _safe_remove(tmp)
 
@@ -490,32 +661,42 @@ def _auto_transcode_job(rel, done_cb=None):
 
 def auto_transcode_async(rel, done_cb=None):
     """下载/重下保存后异步预转码；完成后可选回调（如触发 AI 识别）。"""
+    from . import progress as prog
     if not CONF.get("auto_transcode", True):
         _safe_done(rel, done_cb)
         return
+    enc = pick_encoder()
+    prog.register("transcode", rel, engine=enc, device=encoder_device(enc))
     threading.Thread(target=_auto_transcode_job, args=(rel, done_cb), daemon=True).start()
 
 
 def batch_transcode_pending():
-    """批量把历史非 H.264 录像转为可播格式。"""
+    """批量把历史非 H.264 录像转为可播格式（按配置并发执行）。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from . import progress as prog
     pending = [x["rel"] for x in list_saved() if needs_transcode(x["rel"])]
-    converted = failed = 0
+    enc = pick_encoder()
+    dev = encoder_device(enc)
     for rel in pending:
-        r = transcode_saved_video(rel)
-        if r["status"] == "converted":
-            converted += 1
-        elif r["status"] == "failed":
-            failed += 1
+        prog.register("transcode", rel, engine=enc, device=dev)
+    workers = max(1, min(8, int(CONF.get("transcode_workers") or 2)))
+    converted = failed = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for r in pool.map(lambda rel: transcode_saved_video(rel), pending):
+            if r["status"] == "converted":
+                converted += 1
+            elif r["status"] == "failed":
+                failed += 1
     notify("info", "批量转码完成",
            f"共 {len(pending)} 条需要转码，成功 {converted} 条，失败 {failed} 条")
     return {"pending": len(pending), "converted": converted, "failed": failed}
 
 
 def transcode_stats():
-    """统计待转码的历史录像数量与当前生效编码器。"""
+    """统计待转码的历史录像数量、当前生效编码器与 CPU/GPU 分工。"""
     items = list_saved()
     return {"pending": sum(1 for x in items if needs_transcode(x["rel"])),
-            "total": len(items), "encoder": pick_encoder()}
+            "total": len(items), **engine_status()}
 
 
 def _safe_remove(path):
@@ -809,6 +990,12 @@ def move_to_recycle(rel_path):
     except Exception:
         pass
     drop_transcode_cache(rel_path)
+    try:
+        from . import progress as prog
+        prog.drop("transcode", rel_path)
+        prog.drop("ai", rel_path)
+    except Exception:
+        pass
     items = recycle_load()
     rel_norm = rel_path.replace("\\", "/")
     items.append({"id": bin_name, "orig": rel_norm,

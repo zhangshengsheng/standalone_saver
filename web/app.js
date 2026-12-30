@@ -1313,7 +1313,10 @@ const SettingsView = {
     const cfg = reactive({ system_name: '', save_dir: '', nas_label: '', backfill_days: 3,
                            notify_web: true, notify_desktop: false, notify_webhook: '',
                            battery_warn_enabled: true, battery_warn_threshold: 20,
-                           auto_transcode: true, transcode_mode: 'auto' });
+                           auto_transcode: true, transcode_mode: 'auto',
+                           transcode_workers: 2, transcode_cpu_threads: 2,
+                           ai_backend: 'auto', ai_workers: 2, ai_cpu_threads: 2,
+                           cpu_load_limit: 80 });
     const info = ref(null);
     const mi = ref(null);
     const saving = ref(false);
@@ -1322,9 +1325,21 @@ const SettingsView = {
       try {
         const d = await api('/api/settings');
         Object.assign(cfg, d.config);
-        info.value = { ...d.config, version: d.version, encoder: d.encoder, transcode: d.transcode };
+        if (cfg.transcode_mode === 'software') cfg.transcode_mode = 'cpu';
+        info.value = { ...d.config, version: d.version, encoder: d.encoder,
+                       transcode: d.transcode, engine: d.engine };
         mi.value = d.mi;
       } catch (e) { ElMessage.error(e.message); }
+    }
+    function applyN5105Preset() {
+      cfg.transcode_mode = 'gpu';
+      cfg.transcode_workers = 1;
+      cfg.transcode_cpu_threads = 2;
+      cfg.ai_backend = 'auto';
+      cfg.ai_workers = 2;
+      cfg.ai_cpu_threads = 2;
+      cfg.cpu_load_limit = 75;
+      ElMessage.info('已填入 N5105 推荐配置，请点击「保存设置」生效（Intel QSV 需映射 /dev/dri）');
     }
     async function save() {
       saving.value = true;
@@ -1372,7 +1387,7 @@ const SettingsView = {
     }
     onMounted(load);
     return { cfg, info, mi, saving, pw, save, changePw, store, scanning, scanCorrupt,
-             transcoding, transcodeAll };
+             transcoding, transcodeAll, applyN5105Preset };
   },
   template: `
   <div>
@@ -1434,12 +1449,22 @@ const SettingsView = {
             </el-form-item>
             <el-form-item label="编码方式">
               <el-radio-group v-model="cfg.transcode_mode">
-                <el-radio-button value="auto">自动（优先 GPU 加速）</el-radio-button>
-                <el-radio-button value="software">软件编码（libx264）</el-radio-button>
+                <el-radio-button value="auto">自动（优先 GPU）</el-radio-button>
+                <el-radio-button value="gpu">仅 GPU 硬件</el-radio-button>
+                <el-radio-button value="cpu">仅 CPU 软件</el-radio-button>
               </el-radio-group>
               <div style="color:#9aa8c0;font-size:12px;margin-top:4px">
-                当前生效：<b>{{ info && info.encoder || '—' }}</b>（支持 NVIDIA NVENC / Intel QSV）
+                当前生效：<b>{{ info && info.engine && info.engine.transcode ? info.engine.transcode.encoder : (info && info.encoder || '—') }}</b>
+                （{{ info && info.engine && info.engine.transcode ? info.engine.transcode.device.toUpperCase() : 'CPU' }} · 支持 NVIDIA NVENC / Intel QSV）
               </div>
+            </el-form-item>
+            <el-form-item label="转码并行数">
+              <el-input-number v-model="cfg.transcode_workers" :min="1" :max="8" size="small" />
+              <span style="color:#9aa8c0;font-size:12px;margin-left:10px">同时转码的录像数</span>
+            </el-form-item>
+            <el-form-item label="转码 CPU 线程">
+              <el-input-number v-model="cfg.transcode_cpu_threads" :min="1" :max="16" size="small" />
+              <span style="color:#9aa8c0;font-size:12px;margin-left:10px">单个 ffmpeg 任务的线程数</span>
             </el-form-item>
             <el-form-item label="历史录像转换">
               <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -1455,6 +1480,46 @@ const SettingsView = {
         </div>
 
         <div class="panel panel-pad">
+          <div class="panel-title"><span class="bar"></span>CPU / GPU 分工与 AI 并发</div>
+          <el-form label-position="top">
+            <el-form-item label="AI 推理后端">
+              <el-radio-group v-model="cfg.ai_backend">
+                <el-radio-button value="auto">自动探测</el-radio-button>
+                <el-radio-button value="cpu">CPU 推理</el-radio-button>
+                <el-radio-button value="gpu">GPU 优先（OpenCL / CUDA）</el-radio-button>
+              </el-radio-group>
+              <div style="color:#9aa8c0;font-size:12px;margin-top:4px">
+                当前生效：<b>{{ info && info.engine && info.engine.ai ? info.engine.ai.backend : '—' }}</b>
+                <span v-if="info && info.engine && info.engine.ai && info.engine.ai.fallback" style="color:#ffcf8a">（GPU 不可用，已回退 CPU）</span>
+                <span>· OpenCV 推理不支持时会安全回退 CPU</span>
+              </div>
+            </el-form-item>
+            <el-form-item label="AI 并行数">
+              <el-input-number v-model="cfg.ai_workers" :min="1" :max="8" size="small" />
+              <span style="color:#9aa8c0;font-size:12px;margin-left:10px">同时分析录像的线程数，队列积压时增加可加快处理</span>
+            </el-form-item>
+            <el-form-item label="AI CPU 线程">
+              <el-input-number v-model="cfg.ai_cpu_threads" :min="1" :max="16" size="small" />
+              <span style="color:#9aa8c0;font-size:12px;margin-left:10px">OpenCV 单任务线程数，避免与转码互抢 CPU</span>
+            </el-form-item>
+            <el-form-item label="CPU 动态限载">
+              <el-input-number v-model="cfg.cpu_load_limit" :min="0" :max="100" size="small" />
+              <span style="color:#9aa8c0;font-size:12px;margin-left:10px">负载超过该百分比时暂停派发新任务，0 表示不限载</span>
+              <div v-if="info && info.engine" style="color:#9aa8c0;font-size:12px;margin-top:4px">
+                /dev/dri：{{ info.engine.transcode.devices && info.engine.transcode.devices.has_render_node ? '已映射' : '未映射（QSV 不可用）' }}
+                · AI 实测后端：{{ info.engine.ai.backend }}（{{ info.engine.ai.probe_ms || '—' }} ms）
+                <span v-if="info.engine.ai.gpu_device"> · {{ info.engine.ai.gpu_device }}</span>
+              </div>
+            </el-form-item>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+              <el-button @click="applyN5105Preset">应用 N5105 推荐配置</el-button>
+              <span style="color:#9aa8c0;font-size:12px">核显 QSV 转码 + AI 自动选核显/CPU + 75% 动态限载，GPU / CPU 并行不互抢</span>
+            </div>
+            <el-button type="primary" :loading="saving" @click="save">保存性能设置</el-button>
+          </el-form>
+        </div>
+
+        <div class="panel panel-pad">
           <div class="panel-title"><span class="bar"></span>数据维护</div>
           <div style="display:flex;align-items:center;gap:12px">
             <el-button :loading="scanning" @click="scanCorrupt">扫描修复损坏录像</el-button>
@@ -1466,7 +1531,8 @@ const SettingsView = {
           <div class="panel-title"><span class="bar"></span>系统信息</div>
           <div class="kv-list" v-if="info">
             <div class="row"><span class="k">系统版本</span><span class="v">{{ info.version || store.version }}</span></div>
-            <div class="row"><span class="k">转码编码器</span><span class="v">{{ info.encoder || '—' }}</span></div>
+            <div class="row"><span class="k">转码编码器</span><span class="v">{{ info.engine && info.engine.transcode ? info.engine.transcode.encoder : (info.encoder || '—') }}（{{ info.engine && info.engine.transcode ? info.engine.transcode.device.toUpperCase() : 'CPU' }}）</span></div>
+            <div class="row"><span class="k">AI 推理后端</span><span class="v">{{ info.engine && info.engine.ai ? info.engine.ai.backend : '—' }}（并发 {{ info.engine && info.engine.ai ? info.engine.ai.workers : '—' }}）</span></div>
             <div class="row"><span class="k">指纹设备</span><span class="v">{{ info.did || '未绑定' }}</span></div>
             <div class="row"><span class="k">设备型号</span><span class="v">{{ info.model || '未设置' }}</span></div>
             <div class="row"><span class="k">小米账号</span><span class="v">{{ mi && mi.logged_in ? mi.username + '（已登录）' : '未登录' }}</span></div>
@@ -1536,6 +1602,178 @@ const LogsView = {
   </div>`,
 };
 
+/* ---------------- 任务进度 ---------------- */
+const ProgressView = {
+  setup() {
+    const data = ref(null);
+    const loading = ref(true);
+    let timer = null;
+    async function load() {
+      try { data.value = await api('/api/progress'); }
+      catch (e) { /* ignore */ }
+      finally { loading.value = false; }
+    }
+    onMounted(() => { load(); timer = setInterval(load, 2500); });
+    onUnmounted(() => clearInterval(timer));
+    async function clearDone(kind) {
+      try {
+        await api('/api/progress/clear', { method: 'POST', body: kind ? { kind } : {} });
+        ElMessage.success('已清理完成记录');
+        load();
+      } catch (e) { ElMessage.error(e.message); }
+    }
+    async function control(kind, action, rel) {
+      try {
+        await api('/api/progress/control', { method: 'POST', body: { kind, action, rel } });
+        ElMessage.success({ pause: '已暂停', resume: '已继续',
+                            cancel_queued: '已取消排队任务', cancel_one: '已取消' }[action] || '已操作');
+        load();
+      } catch (e) { ElMessage.error(e.message); }
+    }
+    function fmtDur(sec) {
+      if (sec === undefined || sec === null) return '—';
+      if (sec < 60) return sec + ' 秒';
+      return Math.floor(sec / 60) + ' 分 ' + (sec % 60 ? (sec % 60) + ' 秒' : '');
+    }
+    function fmtWait(ts) {
+      if (!ts) return '—';
+      const d = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+      return d < 60 ? d + ' 秒' : Math.floor(d / 60) + ' 分 ' + (d % 60) + ' 秒';
+    }
+    function pctOf(r) { return Math.min(99, Math.max(1, Number(r.progress) || 0)); }
+    const statusColor = { done: '#6ee7c2', skipped: '#8b98ad', degraded: '#ffcf8a', failed: '#ff9aab' };
+    const statusText = { done: '已完成', skipped: '已跳过', degraded: '降级完成', failed: '失败' };
+    const panels = computed(() => {
+      const d = data.value || {};
+      return [
+        { key: 'transcode', title: '转码进度', desc: '下载后自动转码 · 历史批量转码',
+          info: d.engine && d.engine.transcode, data: d.transcode || {} },
+        { key: 'ai', title: 'AI 分析进度', desc: '抽帧 · 人脸检测 · 人员匹配',
+          info: d.engine && d.engine.ai, data: d.ai || {} },
+      ];
+    });
+    return { data, panels, loading, load, clearDone, control, fmtDur, fmtWait, pctOf,
+             statusColor, statusText };
+  },
+  template: `
+  <div v-loading="loading" class="page">
+    <div class="page-head">
+      <div>
+        <div class="title">任务进度</div>
+        <div class="desc">转码与 AI 识别队列实时监控 · 进行中 / 排队中 / 已完成</div>
+      </div>
+      <div class="tools">
+        <span v-if="data && data.devices" style="color:var(--text-3);font-size:12px;margin-right:8px">
+          CPU 负载 {{ data.devices.cpu_load_pct }}% / 上限 {{ data.devices.cpu_load_limit || '不限' }}%
+          · /dev/dri {{ data.devices.has_render_node ? data.devices.dri_nodes.join(', ') : '未映射' }}
+          <span v-if="data.devices.opencl_device"> · {{ data.devices.opencl_device }}</span>
+        </span>
+        <el-button @click="load"><el-icon><Refresh /></el-icon>刷新</el-button>
+        <el-button @click="clearDone()">清理已完成记录</el-button>
+      </div>
+    </div>
+
+    <div v-for="p in panels" :key="p.key" class="panel panel-pad" style="margin-bottom:16px">
+      <div class="panel-title" style="flex-wrap:wrap;gap:8px">
+        <span class="bar"></span>{{ p.title }}
+        <span style="color:var(--text-3);font-size:12px;font-weight:400">{{ p.desc }}</span>
+        <span style="margin-left:auto;display:flex;align-items:center;gap:8px">
+          <span v-if="p.info" style="color:var(--text-3);font-size:12px;font-weight:400">
+            {{ (p.info.device || 'cpu').toUpperCase() }} · {{ p.info.encoder || p.info.backend || '—' }}
+            · 并发 {{ p.info.workers }} · CPU 线程 {{ p.info.cpu_threads }}
+            <span v-if="p.info.fallback" style="color:#ffcf8a">（GPU 不可用，已回退 CPU）</span>
+          </span>
+          <el-button size="small" type="warning" plain
+                     @click="control(p.key, (data && data.paused && data.paused[p.key]) ? 'resume' : 'pause')">
+            {{ data && data.paused && data.paused[p.key] ? '继续队列' : '暂停队列' }}
+          </el-button>
+          <el-button size="small" type="danger" plain @click="control(p.key, 'cancel_queued')">取消排队</el-button>
+        </span>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;gap:12px;margin-bottom:16px">
+        <div style="flex:1;min-width:120px;background:rgba(122,167,255,.10);border-radius:10px;padding:10px 14px">
+          <div style="color:var(--text-3);font-size:12px">进行中</div>
+          <div style="font-size:22px;font-weight:600;color:#7aa7ff">{{ p.data.counts ? p.data.counts.running : 0 }}</div>
+        </div>
+        <div style="flex:1;min-width:120px;background:rgba(255,207,138,.10);border-radius:10px;padding:10px 14px">
+          <div style="color:var(--text-3);font-size:12px">排队中</div>
+          <div style="font-size:22px;font-weight:600;color:#ffcf8a">{{ p.data.counts ? p.data.counts.queued : 0 }}</div>
+        </div>
+        <div style="flex:1;min-width:120px;background:rgba(110,231,194,.10);border-radius:10px;padding:10px 14px">
+          <div style="color:var(--text-3);font-size:12px">已完成</div>
+          <div style="font-size:22px;font-weight:600;color:#6ee7c2">{{ p.data.counts ? p.data.counts.done : 0 }}</div>
+        </div>
+        <div style="flex:1;min-width:120px;background:rgba(255,154,171,.10);border-radius:10px;padding:10px 14px">
+          <div style="color:var(--text-3);font-size:12px">失败</div>
+          <div style="font-size:22px;font-weight:600;color:#ff9aab">{{ p.data.counts ? p.data.counts.failed : 0 }}</div>
+        </div>
+        <div style="flex:1;min-width:140px;background:rgba(139,152,173,.10);border-radius:10px;padding:10px 14px">
+          <div style="color:var(--text-3);font-size:12px">预计剩余 / 平均耗时</div>
+          <div style="font-size:16px;font-weight:600;color:var(--text-1);margin-top:5px">
+            {{ p.data.eta_seconds ? fmtDur(p.data.eta_seconds) : '—' }}
+            <span style="font-size:11px;color:var(--text-3);font-weight:400"> / {{ p.data.avg_seconds ? fmtDur(p.data.avg_seconds) : '—' }}</span>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="p.data.running && p.data.running.length" style="margin-bottom:16px">
+        <div style="color:var(--text-2);font-size:13px;margin-bottom:8px">正在进行中（{{ p.data.running.length }}）</div>
+        <div v-for="r in p.data.running" :key="'r-' + r.rel"
+             style="border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-bottom:8px">
+          <div style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:6px">
+            <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" :title="r.rel">{{ r.name }}</span>
+            <span style="color:var(--text-3);font-size:12px">{{ r.stage }}</span>
+            <span style="color:#7aa7ff;font-size:12px">{{ r.engine || '—' }}</span>
+            <span style="color:var(--text-3);font-size:12px">已用 {{ fmtDur(r.elapsed || (r.started_at ? (Math.floor(Date.now()/1000) - r.started_at) : 0)) }}</span>
+            <el-button size="small" type="danger" text @click="control(p.key, 'cancel_one', r.rel)">取消</el-button>
+          </div>
+          <el-progress :percentage="pctOf(r)" :stroke-width="6" :show-text="false" />
+        </div>
+      </div>
+
+      <div v-if="p.data.queued && p.data.queued.length" style="margin-bottom:16px">
+        <div style="color:var(--text-2);font-size:13px;margin-bottom:6px">排队等待（{{ p.data.queued.length }}）</div>
+        <div style="max-height:160px;overflow-y:auto">
+          <div v-for="r in p.data.queued.slice(0, 15)" :key="'q-' + r.rel"
+               style="display:flex;gap:10px;padding:5px 2px;font-size:12px;color:var(--text-2)">
+            <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" :title="r.rel">{{ r.name }}</span>
+            <span style="color:var(--text-3)">已等待 {{ fmtWait(r.queued_at) }}</span>
+            <el-button size="small" type="danger" text @click="control(p.key, 'cancel_one', r.rel)">取消</el-button>
+          </div>
+        </div>
+        <div v-if="p.data.queued.length > 15" style="color:var(--text-3);font-size:12px">
+          其余 {{ p.data.queued.length - 15 }} 条省略…
+        </div>
+      </div>
+
+      <div v-if="p.data.completed && p.data.completed.length">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">
+          <span style="color:var(--text-2);font-size:13px">已完成（最近 {{ Math.min(20, p.data.completed.length) }} 条）</span>
+          <el-button size="small" text @click="clearDone(p.key)">清空</el-button>
+        </div>
+        <el-table :data="p.data.completed.slice(0, 20)" size="small" style="width:100%">
+          <el-table-column prop="name" label="录像" min-width="200" show-overflow-tooltip />
+          <el-table-column label="状态" width="96">
+            <template #default="{ row }">
+              <span :style="{ color: statusColor[row.status] || '#8b98ad' }">{{ statusText[row.status] || row.status }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="引擎" width="150">
+            <template #default="{ row }">{{ row.engine || '—' }} <span style="color:var(--text-3)">{{ (row.device || '').toUpperCase() }}</span></template>
+          </el-table-column>
+          <el-table-column label="耗时" width="90">
+            <template #default="{ row }">{{ fmtDur(row.elapsed) }}</template>
+          </el-table-column>
+          <el-table-column prop="detail" label="说明" min-width="180" show-overflow-tooltip />
+        </el-table>
+      </div>
+      <el-empty v-else-if="!(p.data.running && p.data.running.length) && !(p.data.queued && p.data.queued.length)"
+                description="暂无任务记录" :image-size="60" />
+    </div>
+  </div>`
+};
+
 /* ---------------- AI 识别 ---------------- */
 const AiView = {
   setup() {
@@ -1550,7 +1788,8 @@ const AiView = {
     const allTotal = ref(0);
     const personQuery = ref('');
     const PAGE_SIZE = 60;
-    const cfg = reactive({ ai_match_threshold: 0.363, ai_recycle_empty: false, ai_auto_analyze: false });
+    const cfg = reactive({ ai_match_threshold: 0.363, ai_recycle_empty: false, ai_auto_analyze: false,
+                           ai_backend: 'auto', ai_workers: 2, ai_cpu_threads: 2, cpu_load_limit: 80 });
     const analyzing = ref(false);
     const detailDlg = reactive({ open: false, person: null, samples: [], videos: [] });
     const previewRel = ref('');
@@ -1929,6 +2168,14 @@ const AiView = {
             <span :style="{ color: st.models.sface.ready ? '#6ee7c2' : '#ffcf8a' }">{{ st.models.sface.ready ? (st.builtin ? '镜像内置' : '就绪') : '未下载' }}</span></div>
           <div class="ai-model-row"><span>OpenCV 推理引擎</span>
             <span :style="{ color: st.opencv ? '#6ee7c2' : '#ff9aab' }">{{ st.opencv ? '已安装' : '未安装' }}</span></div>
+          <div class="ai-model-row"><span>实际推理设备</span>
+            <span :style="{ color: st.engine && st.engine.device === 'gpu' ? '#6ee7c2' : '#8b98ad' }">
+              {{ st.engine ? (st.engine.backend + ' · ' + st.engine.device.toUpperCase() + (st.engine.probe_ms ? ' · 实测 ' + st.engine.probe_ms + 'ms' : '')) : '—' }}
+            </span></div>
+          <div class="ai-model-row"><span>GPU 设备节点（/dev/dri）</span>
+            <span :style="{ color: st.engine && st.engine.dri_ready ? '#6ee7c2' : '#ffcf8a' }">
+              {{ st.engine && st.engine.dri_ready ? (st.engine.gpu_device || 'renderD128 已就绪') : '未映射（自动使用 CPU）' }}
+            </span></div>
           <div v-if="!st.ready" style="margin:8px 0 4px">
             <el-button size="small" type="primary" :loading="st.downloading" @click="downloadModels">下载模型</el-button>
           </div>
@@ -1946,6 +2193,26 @@ const AiView = {
             <el-form-item label="自动分析">
               <el-switch v-model="cfg.ai_auto_analyze" />
               <span class="thr-hint">新录像保存后自动加入识别队列</span>
+            </el-form-item>
+            <el-form-item label="推理后端">
+              <el-radio-group v-model="cfg.ai_backend">
+                <el-radio-button value="auto">自动</el-radio-button>
+                <el-radio-button value="cpu">CPU</el-radio-button>
+                <el-radio-button value="gpu">GPU 优先</el-radio-button>
+              </el-radio-group>
+              <span class="thr-hint">仅当模型真实推理成功时才启用 GPU，否则自动回退 CPU</span>
+            </el-form-item>
+            <el-form-item label="分析并行数">
+              <el-input-number v-model="cfg.ai_workers" :min="1" :max="8" size="small" />
+              <span class="thr-hint">队列积压时可增加，建议 2~4（N5105）</span>
+            </el-form-item>
+            <el-form-item label="CPU 线程">
+              <el-input-number v-model="cfg.ai_cpu_threads" :min="1" :max="16" size="small" />
+              <span class="thr-hint">单个分析任务的 OpenCV 线程数</span>
+            </el-form-item>
+            <el-form-item label="CPU 限载 (%)">
+              <el-input-number v-model="cfg.cpu_load_limit" :min="0" :max="100" size="small" />
+              <span class="thr-hint">超过该负载暂停派发新任务，0 为不限载</span>
             </el-form-item>
             <el-form-item>
               <el-button type="primary" size="small" @click="saveCfg">保存设置</el-button>
@@ -2056,6 +2323,7 @@ const ROUTES = [
   { path: '/notifications', label: '消息通知', icon: 'ChatDotRound' },
   { path: '/cloud', label: '云端录像', icon: 'Cloudy' },
   { path: '/ai', label: 'AI 识别', icon: 'MagicStick' },
+  { path: '/tasks', label: '任务进度', icon: 'DataLine' },
   { path: '/recycle', label: '回收站', icon: 'Delete' },
   { path: '/settings', label: '系统设置', icon: 'Setting' },
   { path: '/logs', label: '运行日志', icon: 'Document' },
@@ -2063,7 +2331,7 @@ const ROUTES = [
 const VIEWS = {
   '/': DashboardView, '/videos': VideosView, '/events': EventsView, '/storage': StorageView,
   '/devices': DevicesView, '/notifications': NotificationsView, '/cloud': CloudView,
-  '/ai': AiView,
+  '/ai': AiView, '/tasks': ProgressView,
   '/recycle': RecycleView, '/settings': SettingsView, '/logs': LogsView,
 };
 

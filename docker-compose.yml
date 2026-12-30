@@ -46,6 +46,11 @@ services:
       # 数据持久化；冒号左侧可改为 NAS 路径，例如 /vol1/1000/SmartLock
       - "${DATA_DIR:-./data}:/data"
 
+    # Intel 核显（如 N5015 / N100）启用 QSV 硬件转码时，取消下面 2 行注释，
+    # 并在「系统设置 → 转码设置」中选择「GPU 硬件编码」：
+    # devices:
+    #   - /dev/dri:/dev/dri
+
     # 健康检查：未登录也能访问的接口，返回 200 即正常
     healthcheck:
       test:
@@ -66,6 +71,7 @@ services:
         max-file: "3"
 
     # 资源限制（按 NAS 性能自行调整；不需要可整段删除）
+    # N5015 等 4 核低功耗 CPU 可把 cpus 调为 "4.0"，并在设置中限制转码/AI 各 2 线程避免互抢
     deploy:
       resources:
         limits:

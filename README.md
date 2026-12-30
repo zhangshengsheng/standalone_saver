@@ -72,7 +72,27 @@ TZ=Asia/Shanghai
 
 镜像已内置 ffmpeg 与 YuNet / SFace 两个 ONNX 识别模型（约 39 MB），构建与运行均无需再从 GitHub 下载模型。
 
-转码会自动探测 GPU 硬件编码器（NVIDIA `h264_nvenc` / Intel `h264_qsv` / macOS `h264_videotoolbox`），实测不可用时自动回退 `libx264`；在 Docker 中使用 NVIDIA GPU 需安装 `nvidia-container-toolkit` 并按 `docker-compose.yml` 中的注释开放 GPU 设备，系统设置页可查看当前生效的编码器。
+转码会自动探测 GPU 硬件编码器（NVIDIA `h264_nvenc` / Intel `h264_qsv` / macOS `h264_videotoolbox`），实测不可用时自动回退 `libx264`；在 Docker 中使用 NVIDIA GPU 需安装 `nvidia-container-toolkit` 并按 `docker-compose.yml` 中的注释开放 GPU 设备，系统设置页可查看当前生效的编码器。Intel 核显（如 N5015 / N100）启用 QSV 需取消 `docker-compose.yml` 中 `/dev/dri:/dev/dri` 的注释。
+
+### 进度管理与 CPU / GPU 分工
+
+「任务进度」页面实时展示转码与 AI 识别两条管线的**进行中、排队中、已完成/失败**明细、实时百分比、耗时与预计剩余时间；重启后未完成 AI 队列会自动恢复，不会一直停留在排队中。
+
+系统设置与 AI 识别 → 设置支持分别定制 CPU / GPU 资源：
+
+| 配置 | 说明 | 默认 |
+| --- | --- | --- |
+| `transcode_mode` | `auto` 优先 GPU / `gpu` 仅硬件编码 / `cpu` 仅 libx264 | `auto` |
+| `transcode_workers` | 并行转码任务数 | `2` |
+| `transcode_cpu_threads` | 单个 ffmpeg 任务的 CPU 线程数 | `2` |
+| `ai_backend` | `auto` 自动探测 / `cpu` 强制 CPU / `gpu` 优先 OpenCL、CUDA | `auto` |
+| `ai_workers` | 并行 AI 分析线程数 | `2` |
+| `ai_cpu_threads` | OpenCV 推理线程数 | `2` |
+| `cpu_load_limit` | CPU 负载上限（%），超过时暂停派发新任务，`0` 不限载 | `80` |
+
+**N5105 / N5015 等 4 核低功耗 CPU 推荐**：映射 `/dev/dri` → 转码选「GPU 硬件编码（QSV）」、转码并发 1、AI 后端「自动探测」（真实模型推理成功才用 OpenCL GPU，否则回退 CPU）、AI 并发 2、各 CPU 线程数 2、CPU 限载 75%。核显做转码、CPU/GPU 做识别，两条管线并行且不会长期占满 CPU，不影响 NAS 文件共享与其它容器。系统设置页可一键应用该预设。
+
+任务进度页支持对两条管线分别**暂停 / 继续 / 取消排队 / 取消单条**，并展示 `/dev/dri` 节点、OpenCL 设备、实测推理耗时与 CPU 负载；服务重启后未完成的 AI 与转码任务会自动恢复（断点续跑）。
 
 镜像地址：`ghcr.io/zhangshengsheng/standalone_saver:latest`
 
@@ -83,7 +103,8 @@ main.py                 启动入口
 backend/
   main.py               FastAPI 路由与接口
   cloud.py              小米云登录、事件查询、录像下载、后台守护
-  media.py              录像索引、播放、下载、删除、回收站、存储统计
+  media.py              录像索引、播放、转码、下载、删除、回收站、存储统计
+  progress.py           转码 / AI 统一进度管理与实时状态
   auth.py               访问密码、会话、验证码与登录封禁
   config.py             配置读写与默认值
 web/

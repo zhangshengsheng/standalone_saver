@@ -21,6 +21,8 @@ import time
 import numpy as np
 
 from .config import APP_DIR, CONF, DATA_DIR, LOCK, runtime_save
+from . import progress as prog
+from . import resources as res
 
 DB_FILE = os.path.join(DATA_DIR, "ai.db")
 DATA_MODEL_DIR = os.path.join(DATA_DIR, "models")
@@ -78,8 +80,24 @@ MAX_FRAMES = 30
 
 _state = {"downloading": False, "error": "", "done_at": 0}
 _work_q: "queue.Queue[str]" = queue.Queue()
-_worker = None
+_WORKERS = []
+_WORK_LOCK = threading.Lock()
 _cv = None  # 惰性加载的 cv2
+_BACKEND_CACHE = None  # 缓存探测到的推理后端
+
+
+def _ai_workers():
+    try:
+        return max(1, min(8, int(CONF.get("ai_workers") or 2)))
+    except (TypeError, ValueError):
+        return 2
+
+
+def _ai_threads():
+    try:
+        return max(1, min(16, int(CONF.get("ai_cpu_threads") or 2)))
+    except (TypeError, ValueError):
+        return 2
 
 
 def _cv2():
@@ -87,7 +105,128 @@ def _cv2():
     if _cv is None:
         import cv2
         _cv = cv2
+    try:
+        _cv.setNumThreads(_ai_threads())
+    except Exception:
+        pass
     return _cv
+
+
+def _available_backends():
+    """按优先级列出可尝试的推理后端（CUDA → OpenCL → CPU）。
+
+    只有真实存在 GPU 设备与驱动时才加入 GPU 候选，避免新版 OpenCV
+    忽略 backend 参数后仍误报 GPU 执行。
+    """
+    cv2 = _cv2()
+    dnn = getattr(cv2, "dnn", None)
+    devs = res.gpu_devices()
+    out = []
+    cuda_ready = False
+    if devs.get("nvidia"):
+        try:
+            cuda = getattr(cv2, "cuda", None)
+            cuda_ready = bool(cuda and cuda.getCudaEnabledDeviceCount() > 0)
+        except Exception:
+            cuda_ready = False
+    if cuda_ready and dnn is not None and hasattr(dnn, "DNN_BACKEND_CUDA") and hasattr(dnn, "DNN_TARGET_CUDA"):
+        out.append((dnn.DNN_BACKEND_CUDA, dnn.DNN_TARGET_CUDA, "cuda", "gpu"))
+    if (devs.get("has_render_node") or devs.get("opencl_device")) and dnn is not None and hasattr(dnn, "DNN_TARGET_OPENCL"):
+        try:
+            if cv2.ocl.haveOpenCL():
+                cv2.ocl.setUseOpenCL(True)
+                out.append((dnn.DNN_BACKEND_OPENCV, dnn.DNN_TARGET_OPENCL, "opencl", "gpu"))
+        except Exception:
+            pass
+    out.append((getattr(dnn, "DNN_BACKEND_OPENCV", 0),
+                getattr(dnn, "DNN_TARGET_CPU", 0), "cpu", "cpu"))
+    return out
+
+
+def _probe_backend(bid, tid):
+    """用真实模型做一次推理实测，返回 (是否可用, 耗时毫秒)。
+
+    仅检测到 GPU 设备不代表模型算子都支持：必须实际加载模型并执行推理，
+    检查输出无异常后才认定该后端可用。
+    """
+    cv2 = _cv2()
+    t0 = time.perf_counter()
+    try:
+        yunet = cv2.FaceDetectorYN.create(
+            os.path.join(MODEL_DIR, MODELS["yunet"]["file"]), "", (320, 320),
+            score_threshold=0.6, nms_threshold=0.3, top_k=5000,
+            backend_id=bid, target_id=tid)
+        sface = cv2.FaceRecognizerSF.create(
+            os.path.join(MODEL_DIR, MODELS["sface"]["file"]), "",
+            backend_id=bid, target_id=tid)
+        yunet.setInputSize((320, 320))
+        _ok, faces = yunet.detect(np.zeros((320, 320, 3), dtype=np.uint8))
+        # 空白图允许无人脸（faces is None 或形状合法），但不能抛异常或返回非法结构
+        if faces is not None and len(faces.shape) != 2:
+            return False, 0
+        return True, round((time.perf_counter() - t0) * 1000, 1)
+    except Exception:
+        return False, 0
+
+
+def _active_backend(refresh=False):
+    """返回当前生效的 AI 推理后端（含真实探测耗时与设备信息）。"""
+    global _BACKEND_CACHE
+    mode = str(CONF.get("ai_backend") or "auto").lower()
+    if _BACKEND_CACHE is not None and not refresh and _BACKEND_CACHE["mode"] == mode:
+        return _BACKEND_CACHE
+    st = models_status()
+    candidates = _available_backends()
+    if mode == "cpu":
+        candidates = [c for c in candidates if c[3] == "cpu"]
+    chosen = None
+    probe_ms = 0
+    if st["ready"]:
+        for bid, tid, label, device in candidates:
+            ok, ms = _probe_backend(bid, tid)
+            if ok:
+                chosen = (bid, tid, label, device)
+                probe_ms = ms
+                break
+    if chosen is None:
+        bid, tid, label, device = candidates[-1]
+        chosen = (bid, tid, label, device)
+    bid, tid, label, device = chosen
+    devs = res.gpu_devices()
+    _BACKEND_CACHE = {
+        "backend": bid, "target": tid, "label": label, "device": device,
+        "mode": mode, "fallback": mode == "gpu" and device != "gpu",
+        "probe_ms": probe_ms,
+        "gpu_device": devs.get("opencl_device") or (
+            "renderD128" if devs.get("has_render_node") else ""),
+        "dri_ready": devs.get("has_render_node", False),
+        "workers": _ai_workers(), "cpu_threads": _ai_threads(),
+    }
+    return _BACKEND_CACHE
+
+
+def sync_workers():
+    """配置变更后调用，动态调整 AI 并发线程数与 OpenCV 线程数。"""
+    global _BACKEND_CACHE
+    _BACKEND_CACHE = None
+    _cv2()
+    target = _ai_workers()
+    with _WORK_LOCK:
+        _WORKERS[:] = [t for t in _WORKERS if t.is_alive()]
+        while len(_WORKERS) < target:
+            t = threading.Thread(target=_worker_loop, daemon=True,
+                                 name=f"ai-worker-{len(_WORKERS) + 1}")
+            t.start()
+            _WORKERS.append(t)
+
+
+def ai_engine_status():
+    b = _active_backend()
+    return {"backend": b["label"], "device": b["device"], "mode": b["mode"],
+            "fallback": b["fallback"], "workers": b["workers"],
+            "cpu_threads": b["cpu_threads"],
+            "running": sum(1 for r in prog.snapshot("ai")["ai"]["running"]),
+            "queued": sum(1 for r in prog.snapshot("ai")["ai"]["queued"])}
 
 
 def human_log(msg):
@@ -260,11 +399,20 @@ def _detectors():
     st = models_status()
     if not st["ready"]:
         raise RuntimeError("模型未就绪，请先在「AI 识别」页面下载模型")
-    yunet = cv2.FaceDetectorYN.create(
-        os.path.join(MODEL_DIR, MODELS["yunet"]["file"]), "", (320, 320),
-        score_threshold=0.6)
-    sface = cv2.FaceRecognizerSF.create(
-        os.path.join(MODEL_DIR, MODELS["sface"]["file"]), "")
+    b = _active_backend()
+    ym = os.path.join(MODEL_DIR, MODELS["yunet"]["file"])
+    sm = os.path.join(MODEL_DIR, MODELS["sface"]["file"])
+    try:
+        yunet = cv2.FaceDetectorYN.create(
+            ym, "", (320, 320), score_threshold=0.6,
+            nms_threshold=0.3, top_k=5000,
+            backend_id=b["backend"], target_id=b["target"])
+        sface = cv2.FaceRecognizerSF.create(
+            sm, "", backend_id=b["backend"], target_id=b["target"])
+    except (TypeError, cv2.error):
+        # 旧版 OpenCV 不支持显式 backend/target 参数
+        yunet = cv2.FaceDetectorYN.create(ym, "", (320, 320), score_threshold=0.6)
+        sface = cv2.FaceRecognizerSF.create(sm, "")
     hog = cv2.HOGDescriptor()
     hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
     return yunet, sface, hog
@@ -358,8 +506,14 @@ def _save_face_snapshot(img, box):
 
 # ---------------- 分析管线 ----------------
 
-def analyze_video(rel):
-    """分析单个录像并落库。返回分类。"""
+def analyze_video(rel, progress_cb=None):
+    """分析单个录像并落库。返回分类；progress_cb(stage, pct) 用于上报实时进度。"""
+    def report(stage, pct):
+        if progress_cb:
+            try:
+                progress_cb(stage, pct)
+            except Exception:
+                pass
     from . import media
     src = media.safe_join(rel)
     if not os.path.isfile(src):
@@ -381,9 +535,15 @@ def analyze_video(rel):
     unknown_feats = []  # (feat, ts, quality, box, img)
     error = ""
     try:
+        report("抽取视频帧", 8)
         tmpd, files = _extract_frames(src, duration)
         frames = len(files)
+        report(f"抽帧完成 · {frames} 帧", 25)
         for i, fn in enumerate(files):
+            if prog.is_cancelled(rel):
+                raise InterruptedError("任务已取消")
+            report(f"识别帧 {i + 1}/{frames}", 25 + int(68 * (i + 1) / max(1, frames)))
+            res.yield_cpu(0.005)   # 低优先级让出，避免长期占满 CPU
             img = _cv2().imread(os.path.join(tmpd, fn))
             if img is None:
                 continue
@@ -420,7 +580,10 @@ def analyze_video(rel):
                             "UPDATE persons SET updated_at=? WHERE id=?", (now, pid))
                     else:
                         unknown_feats.append((feat, ts, score, frow, img))
+        report("写入识别结果", 96)
         conn.commit()
+    except InterruptedError:
+        raise
     except Exception as e:
         error = f"{type(e).__name__}: {str(e)[:200]}"
     finally:
@@ -740,21 +903,46 @@ def stats():
 
 def _worker_loop():
     while True:
+        # 暂停与 CPU 动态限载：低优先级运行，不影响 NAS 文件共享与其它容器
+        if prog.is_paused("ai"):
+            time.sleep(0.6)
+            continue
+        if not res.wait_capacity(lambda: prog.is_paused("ai")):
+            time.sleep(0.6)
+            continue
         rel = _work_q.get()
         try:
-            analyze_video(rel)
-        except Exception:
-            pass
+            if prog.is_cancelled(rel):
+                prog.finish("ai", rel, "failed", "用户取消")
+                continue
+            b = _active_backend()
+            prog.start("ai", rel, engine=b["label"], device=b["device"], stage="准备分析")
+
+            def cb(stage, pct):
+                prog.update("ai", rel, pct, stage=stage,
+                            engine=b["label"], device=b["device"])
+
+            cat = analyze_video(rel, progress_cb=cb)
+            prog.finish("ai", rel, "done", f"分类 {cat}", b["label"], b["device"])
+        except InterruptedError:
+            prog.finish("ai", rel, "failed", "用户取消")
+        except Exception as e:
+            prog.finish("ai", rel, "failed", f"{type(e).__name__}: {str(e)[:160]}")
         finally:
+            prog.clear_cancel(rel)
             _work_q.task_done()
+            res.yield_cpu(0.2)
 
 
 def enqueue(rel):
-    global _worker
     init_db()
-    if _worker is None or not _worker.is_alive():
-        _worker = threading.Thread(target=_worker_loop, daemon=True)
-        _worker.start()
+    sync_workers()
+    rel = str(rel).replace("\\", "/")
+    # 同一录像已在队列中时不重复排队
+    if rel in _work_q.queue:
+        return
+    b = _active_backend()
+    prog.register("ai", rel, engine=b["label"], device=b["device"])
     conn = db()
     conn.execute("""INSERT INTO video_ai(rel,category,person_count,face_count,frames,
                     analyzed_at,error,duration) VALUES(?,?,?,?,?,?,?,?)
@@ -765,8 +953,26 @@ def enqueue(rel):
     _work_q.put(rel)
 
 
+def resume_queued():
+    """服务启动时把上次未完成（QUEUED）的录像重新加入队列，避免永久排队。"""
+    init_db()
+    sync_workers()
+    conn = db()
+    rels = [r["rel"] for r in conn.execute(
+        "SELECT rel FROM video_ai WHERE category='QUEUED' ORDER BY analyzed_at").fetchall()]
+    conn.close()
+    for rel in rels:
+        enqueue(rel)
+    return len(rels)
+
+
 def queue_size():
     return _work_q.qsize()
+
+
+def pending_count():
+    s = prog.snapshot("ai")["ai"]["counts"]
+    return s["running"] + s["queued"]
 
 
 def snapshot_b64(sample_id):

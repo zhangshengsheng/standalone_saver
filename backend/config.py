@@ -16,6 +16,7 @@ RUNTIME_FILES = {
     "storage_log": os.path.join(DATA_DIR, "storage_log.json"),
     "shares": os.path.join(DATA_DIR, "shares.json"),
     "op_log": os.path.join(DATA_DIR, "op_log.json"),
+    "progress": os.path.join(DATA_DIR, "progress.json"),
 }
 
 DEFAULT_CONF = {
@@ -43,11 +44,17 @@ DEFAULT_CONF = {
     "battery_warn_threshold": 20,
     # 媒体转码：新录像保存后自动转为浏览器可直接播放的 H.264 MP4
     "auto_transcode": True,
-    "transcode_mode": "auto",  # auto=优先 GPU 硬件加速；software=强制 libx264
+    "transcode_mode": "auto",        # auto=优先 GPU；gpu=仅硬件编码；cpu/software=仅 libx264
+    "transcode_workers": 2,          # 并行转码任务数
+    "transcode_cpu_threads": 2,      # 单个 ffmpeg 任务的 CPU 线程数
     # AI 识别
     "ai_match_threshold": 0.363,
     "ai_recycle_empty": False,
     "ai_auto_analyze": False,
+    "ai_backend": "auto",            # auto=自动探测；cpu=强制 CPU；gpu=优先 OpenCL/CUDA
+    "ai_workers": 2,                 # 并行 AI 分析线程数
+    "ai_cpu_threads": 2,             # OpenCV 推理线程数
+    "cpu_load_limit": 80,            # 系统负载超过此百分比(%)时暂停派发新任务；0=不限载
 }
 
 LOCK = threading.RLock()

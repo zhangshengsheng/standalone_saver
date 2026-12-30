@@ -13,10 +13,10 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
-from . import ai as aimod, auth, cloud as cloudsvc, media
+from . import ai as aimod, auth, cloud as cloudsvc, media, progress as prog, resources as res
 from .config import APP_DIR, CONF, conf_update, ensure_dirs
 
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.2.0"
 WEB_DIR = os.path.join(APP_DIR, "web")
 
 app = FastAPI(title="智能锁视频监控中心", version=APP_VERSION, docs_url="/api/docs")
@@ -31,6 +31,13 @@ def _startup():
         pass
     try:
         media.meta_backfill()
+    except Exception:
+        pass
+    try:
+        media.sync_workers()
+        aimod.resume_queued()   # 重启后恢复未完成 AI 队列，避免永久排队
+        for rel in prog.pending_rels("transcode"):
+            media.auto_transcode_async(rel)  # 恢复未完成的转码任务
     except Exception:
         pass
     cloudsvc.start_background()
@@ -422,10 +429,16 @@ def share_media(token: str):
 @app.get("/api/ai/status", dependencies=[Depends(authed)])
 def ai_status():
     return {**aimod.models_status(), "stats": aimod.stats(),
-            "queue": aimod.queue_size(),
+            "queue": aimod.pending_count(),
+            "engine": aimod.ai_engine_status(),
+            "progress": prog.snapshot("ai")["ai"],
             "config": {"ai_match_threshold": float(CONF.get("ai_match_threshold", 0.363)),
                        "ai_recycle_empty": bool(CONF.get("ai_recycle_empty", False)),
-                       "ai_auto_analyze": bool(CONF.get("ai_auto_analyze", False))}}
+                       "ai_auto_analyze": bool(CONF.get("ai_auto_analyze", False)),
+                       "ai_backend": str(CONF.get("ai_backend", "auto")),
+                       "ai_workers": int(CONF.get("ai_workers", 2)),
+                       "ai_cpu_threads": int(CONF.get("ai_cpu_threads", 2)),
+                       "cpu_load_limit": int(CONF.get("cpu_load_limit", 80))}}
 
 
 @app.post("/api/ai/models/download", dependencies=[Depends(authed)])
@@ -541,9 +554,15 @@ def ai_sample_delete(payload: dict = Body(...)):
 
 @app.post("/api/ai/config", dependencies=[Depends(authed)])
 def ai_config(payload: dict = Body(...)):
-    allowed = ("ai_match_threshold", "ai_recycle_empty", "ai_auto_analyze")
-    conf_update(**{k: payload[k] for k in allowed if k in payload})
-    return {"ok": True}
+    allowed = ("ai_match_threshold", "ai_recycle_empty", "ai_auto_analyze",
+               "ai_backend", "ai_workers", "ai_cpu_threads", "cpu_load_limit")
+    u = {k: payload[k] for k in allowed if k in payload}
+    if "ai_backend" in u and u["ai_backend"] not in ("auto", "cpu", "gpu"):
+        raise HTTPException(400, "ai_backend 仅支持 auto / cpu / gpu")
+    conf_update(**u)
+    if any(k in u for k in ("ai_backend", "ai_workers", "ai_cpu_threads")):
+        aimod.sync_workers()
+    return {"ok": True, "engine": aimod.ai_engine_status()}
 
 
 # ---------------- 存储管理 ----------------
@@ -775,6 +794,49 @@ def recycle_delete(payload: dict = Body(...)):
     return {"ok": True}
 
 
+@app.get("/api/progress", dependencies=[Depends(authed)])
+def progress_all():
+    """转码与 AI 识别两条管线的进度：排队中 / 进行中 / 已完成，以及设备与负载状态。"""
+    return {"transcode": prog.snapshot("transcode")["transcode"],
+            "ai": prog.snapshot("ai")["ai"],
+            "engine": {"transcode": media.engine_status(), "ai": aimod.ai_engine_status()},
+            "devices": res.gpu_devices(),
+            "paused": {"transcode": prog.is_paused("transcode"), "ai": prog.is_paused("ai")},
+            "config": {k: CONF.get(k) for k in (
+                "transcode_mode", "transcode_workers", "transcode_cpu_threads",
+                "ai_backend", "ai_workers", "ai_cpu_threads", "cpu_load_limit")}}
+
+
+@app.post("/api/progress/control", dependencies=[Depends(authed)])
+def progress_control(payload: dict = Body(...)):
+    """暂停 / 继续 / 取消排队或单个任务（断点继续由重启或 resume 恢复）。"""
+    kind = payload.get("kind")
+    action = payload.get("action")
+    if kind not in ("transcode", "ai"):
+        raise HTTPException(400, "kind 必须为 transcode 或 ai")
+    if action == "pause":
+        prog.set_paused(kind, True)
+    elif action == "resume":
+        prog.set_paused(kind, False)
+    elif action == "cancel_queued":
+        rels = prog.cancel_queued(kind)
+        return {"ok": True, "cancelled": len(rels)}
+    elif action == "cancel_one":
+        rel = str(payload.get("rel") or "").replace("\\", "/")
+        if not rel:
+            raise HTTPException(400, "缺少 rel")
+        prog.cancel(rel)
+    else:
+        raise HTTPException(400, "action 仅支持 pause / resume / cancel_queued / cancel_one")
+    return {"ok": True}
+
+
+@app.post("/api/progress/clear", dependencies=[Depends(authed)])
+def progress_clear(payload: dict = Body(default={})):
+    prog.clear_completed(payload.get("kind"))
+    return {"ok": True}
+
+
 @app.get("/api/logs", dependencies=[Depends(authed)])
 def logs():
     return {"log": cloudsvc.logs(200), "tasks": cloudsvc.tasks_snapshot(),
@@ -786,6 +848,7 @@ def settings_get():
     safe = {k: v for k, v in CONF.items() if k not in ("web_password", "mi_client_id")}
     return {"config": safe, "mi": cloudsvc.mi_status(), "login_state": cloudsvc.login_state(),
             "version": APP_VERSION, "encoder": media.pick_encoder(),
+            "engine": {"transcode": media.engine_status(), "ai": aimod.ai_engine_status()},
             "transcode": media.transcode_stats()}
 
 
@@ -794,11 +857,20 @@ def settings_set(payload: dict = Body(...)):
     allowed = ("system_name", "did", "model", "save_dir", "nas_label",
                "backfill_days", "notify_web", "notify_desktop", "notify_webhook",
                "battery_warn_enabled", "battery_warn_threshold", "auto_transcode",
-               "transcode_mode")
+               "transcode_mode", "transcode_workers", "transcode_cpu_threads",
+               "ai_backend", "ai_workers", "ai_cpu_threads", "cpu_load_limit")
     update = {k: payload[k] for k in allowed if k in payload}
+    if "transcode_mode" in update and update["transcode_mode"] not in ("auto", "gpu", "cpu", "software"):
+        raise HTTPException(400, "transcode_mode 仅支持 auto / gpu / cpu")
+    if "ai_backend" in update and update["ai_backend"] not in ("auto", "cpu", "gpu"):
+        raise HTTPException(400, "ai_backend 仅支持 auto / cpu / gpu")
     if "save_dir" in update and update["save_dir"]:
         os.makedirs(update["save_dir"], exist_ok=True)
     conf_update(**update)
+    if any(k in update for k in ("transcode_mode", "transcode_workers", "transcode_cpu_threads")):
+        media.sync_workers()
+    if any(k in update for k in ("ai_backend", "ai_workers", "ai_cpu_threads")):
+        aimod.sync_workers()
     media.op_log("修改系统设置", str({k: update[k] for k in update if k != "notify_webhook"}))
     return {"ok": True, "config": {k: v for k, v in CONF.items() if k not in ("web_password", "mi_client_id")}}
 
