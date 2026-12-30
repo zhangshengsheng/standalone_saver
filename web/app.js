@@ -2071,10 +2071,19 @@ const AiView = {
       }, 3000);
     }
     async function analyzeAll() {
+      analyzing.value = true;
+      try {
+        const r = await api('/api/ai/analyze', { method: 'POST', body: {} });
+        ElMessage.success(`已加入 ${r.queued} 条分析任务`);
+        poll();
+      } catch (e) { ElMessage.error(e.message); }
+      finally { analyzing.value = false; }
+    }
+    async function reanalyzeAll() {
       try {
         await ElMessageBox.confirm(
-          '重新分析全部录像（含已分析的）？识别结果会按当前人员库重建，' +
-          '视频较多时需要较长时间。', '分析全部录像', { type: 'warning' });
+          '全部录像重新分析（含已分析的）？识别结果会按当前人员库重建，' +
+          '视频较多时需要较长时间。', '全部重新分析', { type: 'warning' });
       } catch (e) { return; }
       analyzing.value = true;
       try {
@@ -2205,7 +2214,7 @@ const AiView = {
     return { st, loading, persons, pending, filteredPersons, personQuery, videos, videoCat, videoPage,
              videosTotal, allTotal, unanalyzedTotal, progressPct, PAGE_SIZE,
              cfg, analyzing, detailDlg, videoDlg, TABS, tab, goTab,
-             catLabels, catColors, load, loadVideos, downloadModels, analyzeAll, analyzeOne, reanalyze, 
+             catLabels, catColors, load, loadVideos, downloadModels, analyzeAll, analyzeOne, reanalyze, reanalyzeAll, 
              saveCfg, openPerson, renamePerson, ignorePerson, mergePerson, delSample,
              catCount, analyzedTotal, mergeSameNames, openVideoDetail, refreshVideoDlg, filterCat,
              openPlayer, previewRel, fmtSize, fmtDuration, SearchIcon, pvHover, pvCache, personHover, personLeave,
@@ -2221,6 +2230,7 @@ const AiView = {
       <div class="tools">
         <el-button v-if="st && !st.ready" type="warning" plain :loading="st.downloading" @click="downloadModels">下载模型</el-button>
         <el-button type="primary" :loading="analyzing" :disabled="st && !st.ready" @click="analyzeAll">分析全部录像</el-button>
+        <el-button :loading="analyzing" :disabled="st && !st.ready" @click="reanalyzeAll">全部重新分析</el-button>
         <el-button circle @click="load"><el-icon><Refresh /></el-icon></el-button>
       </div>
     </div>
