@@ -16,7 +16,7 @@ from starlette.background import BackgroundTask
 from . import ai as aimod, auth, cloud as cloudsvc, media, progress as prog, resources as res
 from .config import APP_DIR, CONF, conf_update, ensure_dirs
 
-APP_VERSION = "2.3.1"
+APP_VERSION = "2.4.0"
 WEB_DIR = os.path.join(APP_DIR, "web")
 
 app = FastAPI(title="智能锁视频监控中心", version=APP_VERSION, docs_url="/api/docs")
@@ -562,6 +562,40 @@ def ai_merge_duplicates():
 def ai_sample_delete(payload: dict = Body(...)):
     aimod.delete_sample(int(payload.get("id") or 0))
     return {"ok": True}
+
+
+@app.get("/api/ai/reviews", dependencies=[Depends(authed)])
+def ai_reviews(status: str = "pending"):
+    return {"items": aimod.reviews_list(status or "pending"),
+            "count": aimod.reviews_pending_count()}
+
+
+@app.get("/api/ai/review-snapshot", dependencies=[Depends(authed)])
+def ai_review_snapshot(id: int, request: Request):
+    auth.require_auth(request)
+    b64 = aimod.review_snapshot_b64(int(id))
+    if not b64:
+        raise HTTPException(404, "快照不存在")
+    import base64 as _b64
+    return Response(_b64.b64decode(b64), media_type="image/jpeg",
+                    headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.post("/api/ai/reviews/resolve", dependencies=[Depends(authed)])
+def ai_review_resolve(payload: dict = Body(...)):
+    rid = int(payload.get("id") or 0)
+    if not rid:
+        raise HTTPException(400, "缺少条目 ID")
+    try:
+        r = aimod.resolve_review(rid,
+                                 action=payload.get("action") or "confirm",
+                                 pid=payload.get("pid"),
+                                 name=(payload.get("name") or "").strip() or None)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    media.op_log("AI 人脸确认", f"条目 {rid} -> {r.get('action')} "
+                                 f"pid={r.get('pid') or ''}")
+    return r
 
 
 @app.post("/api/ai/config", dependencies=[Depends(authed)])

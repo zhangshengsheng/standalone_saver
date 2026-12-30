@@ -1911,6 +1911,7 @@ const AiView = {
     const loading = ref(true);
     const persons = ref([]);
     const pending = ref([]);
+    const reviews = ref([]);
     const videos = ref([]);
     const videoCat = ref('all');
     const videoPage = ref(1);
@@ -1927,6 +1928,7 @@ const AiView = {
     const TABS = [
       { k: 'overview', label: '总览', icon: 'Odometer' },
       { k: 'persons', label: '人员库', icon: 'User' },
+      { k: 'reviews', label: '待确认面孔', icon: 'QuestionFilled' },
       { k: 'results', label: '识别结果', icon: 'VideoCamera' },
       { k: 'settings', label: '设置', icon: 'Setting' },
     ];
@@ -1957,6 +1959,7 @@ const AiView = {
         Object.assign(cfg, st.value.config || {});
         persons.value = (await api('/api/ai/persons?status=known')).items;
         pending.value = (await api('/api/ai/persons?status=pending')).items;
+        await loadReviews();
         videoPage.value = 1;
         await loadVideos();
         try { allTotal.value = (await api('/api/ai/videos?category=all&page_size=1')).total || 0; } catch (e) {}
@@ -1969,6 +1972,35 @@ const AiView = {
       videos.value = d.items;
       videosTotal.value = d.total || 0;
       if (videoCat.value === 'all') allTotal.value = videosTotal.value;
+    }
+    async function loadReviews() {
+      try {
+        const d = await api('/api/ai/reviews?status=pending');
+        reviews.value = (d.items || []).map(r => ({ ...r, _choice: '', _name: '' }));
+      } catch (e) { reviews.value = []; }
+    }
+    async function resolveReview(r, action) {
+      try {
+        if (action === 'confirm') {
+          if (!r._choice) { ElMessage.warning('请先选择归属人员'); return; }
+          const body = { id: r.id, action: 'confirm' };
+          if (r._choice === '__new__') {
+            if (!(r._name || '').trim()) { ElMessage.warning('请填写新人员名称'); return; }
+            body.name = r._name.trim();
+          } else body.pid = Number(r._choice);
+          await api('/api/ai/reviews/resolve', { method: 'POST', body });
+          ElMessage.success('已确认归属');
+        } else {
+          await api('/api/ai/reviews/resolve', { method: 'POST', body: { id: r.id, action: 'dismiss' } });
+          ElMessage.success('已忽略，该面孔不会进入人员库');
+        }
+        await loadReviews();
+        persons.value = (await api('/api/ai/persons?status=known')).items;
+      } catch (e) { ElMessage.error(e.message); }
+    }
+    function fmtTs(s) {
+      s = Math.max(0, Math.round(s || 0));
+      return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
     }
     async function downloadModels() {
       await api('/api/ai/models/download', { method: 'POST' });
@@ -2093,7 +2125,8 @@ const AiView = {
              catLabels, catColors, load, loadVideos, downloadModels, analyzeAll, analyzeOne,
              saveCfg, openPerson, renamePerson, ignorePerson, mergePerson, delSample,
              catCount, analyzedTotal, mergeSameNames, openVideoDetail, refreshVideoDlg, filterCat,
-             openPlayer, previewRel, fmtSize, fmtDuration, SearchIcon, pvHover, pvCache, personHover, personLeave };
+             openPlayer, previewRel, fmtSize, fmtDuration, SearchIcon, pvHover, pvCache, personHover, personLeave,
+             reviews, loadReviews, resolveReview, fmtTs };
   },
   template: `
   <div v-loading="loading" class="page">
@@ -2116,6 +2149,7 @@ const AiView = {
         <div v-for="t in TABS" :key="t.k" class="ai-tab" :class="{ active: tab === t.k }" @click="goTab(t.k)">
           <el-icon><component :is="t.icon" /></el-icon>{{ t.label }}
           <span v-if="t.k === 'persons' && pending.length" class="ai-tab-badge">{{ pending.length }}</span>
+          <span v-else-if="t.k === 'reviews' && reviews.length" class="ai-tab-badge warn">{{ reviews.length }}</span>
           <span v-else-if="t.k === 'overview' && st.queue" class="ai-tab-badge warn">{{ st.queue }}</span>
         </div>
       </div>
@@ -2185,6 +2219,24 @@ const AiView = {
             </div>
           </div>
         </div>
+
+        <div class="card ai-pending" v-if="reviews.length">
+          <div class="card-title" style="display:flex;align-items:center;gap:8px">
+            待确认面孔
+            <span class="ai-badge" style="color:#7aa7ff;border-color:rgba(122,167,255,.4)">{{ reviews.length }}</span>
+            <span style="color:var(--text-3);font-size:12px;font-weight:400">多人画面中无法自动认定的面孔，需要你确认是谁</span>
+            <el-button link type="primary" size="small" style="margin-left:auto" @click="goTab('reviews')">前往确认 →</el-button>
+          </div>
+          <div class="ai-faces">
+            <div v-for="r in reviews.slice(0, 8)" :key="r.id" class="ai-face">
+              <div class="ava">
+                <img :src="'/api/ai/review-snapshot?id=' + r.id" />
+              </div>
+              <div class="nm" :title="r.video_rel">{{ r.video_rel.split('/').pop() }}</div>
+              <div class="sub">{{ fmtTs(r.ts) }} 处出现</div>
+            </div>
+          </div>
+        </div>
       </template>
 
       <template v-else-if="tab === 'persons'">
@@ -2243,6 +2295,49 @@ const AiView = {
           </div>
           <el-empty v-else-if="persons.length" description="无匹配人员" :image-size="60" />
           <el-empty v-else description="分析录像后，在此确认新人员" :image-size="72" />
+        </div>
+      </template>
+
+      <template v-else-if="tab === 'reviews'">
+        <div class="card">
+          <div class="card-title" style="display:flex;justify-content:space-between;align-items:center">
+            <span>待确认面孔 <span style="color:#8b98ad;font-size:14px">({{ reviews.length }})</span></span>
+            <span style="color:var(--text-3);font-size:12px;font-weight:400">按相似度列出已知候选 · 确认后自动入库用于后续匹配</span>
+          </div>
+          <div v-for="r in reviews" :key="r.id"
+               style="display:flex;gap:16px;padding:16px 0;border-bottom:1px solid rgba(139,152,173,.14);align-items:flex-start">
+            <div style="width:120px;height:120px;flex:none;border-radius:10px;overflow:hidden;background:rgba(139,152,173,.12)">
+              <img :src="'/api/ai/review-snapshot?id=' + r.id"
+                   style="width:100%;height:100%;object-fit:cover" />
+            </div>
+            <div style="flex:1;min-width:0">
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <el-tag size="small" type="info">{{ r.video_rel.split('/').pop() }}</el-tag>
+                <el-tag v-if="r.category" size="small">{{ catLabels[r.category] || r.category }}</el-tag>
+                <span style="color:#8b98ad;font-size:12px">{{ fmtTs(r.ts) }} 处出现 · 清晰度 {{ Math.round((r.quality || 0) * 100) }}%</span>
+              </div>
+              <div style="margin:10px 0 6px;color:var(--text-2);font-size:13px">这张面孔是谁？库中没有就新建人员：</div>
+              <el-radio-group v-model="r._choice" size="small">
+                <el-radio v-for="c in r.candidates" :key="c.pid" :value="String(c.pid)">
+                  <span style="display:inline-flex;align-items:center;gap:6px">
+                    <img v-if="c.sample_id" :src="'/api/ai/snapshot?sample_id=' + c.sample_id"
+                         style="width:24px;height:24px;border-radius:50%;object-fit:cover" />
+                    {{ c.name }}
+                    <span style="color:#8b98ad;font-size:12px">{{ (c.sim * 100).toFixed(1) }}%</span>
+                  </span>
+                </el-radio>
+                <el-radio value="__new__">新人员</el-radio>
+              </el-radio-group>
+              <div v-if="r._choice === '__new__'" style="margin-top:8px">
+                <el-input v-model="r._name" size="small" placeholder="新人员名称" style="width:220px" />
+              </div>
+              <div style="margin-top:10px;display:flex;gap:8px">
+                <el-button size="small" type="primary" :disabled="!r._choice" @click="resolveReview(r, 'confirm')">确认归属</el-button>
+                <el-button size="small" @click="resolveReview(r, 'dismiss')">都不是 · 忽略</el-button>
+              </div>
+            </div>
+          </div>
+          <el-empty v-if="!reviews.length" description="暂无待确认面孔" :image-size="72" />
         </div>
       </template>
 

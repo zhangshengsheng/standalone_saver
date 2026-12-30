@@ -107,6 +107,12 @@ def _cv2():
     if _cv is None:
         import cv2
         _cv = cv2
+        # OpenCV 5.x 新 DNN 引擎每帧刷 "Targets are not supported by the new
+        # graph engine" WARN，且该 target 本就不生效；抑制到 ERROR 级避免刷屏
+        try:
+            _cv.setLogLevel(_cv.LOG_LEVEL_ERROR)
+        except Exception:
+            pass
     try:
         _cv.setNumThreads(_ai_threads())
     except Exception:
@@ -133,7 +139,15 @@ def _available_backends(mode="auto"):
             out.append(("ov", 0, "openvino", "gpu"))
         else:
             reasons.append(("openvino", why, "确认镜像内 openvino 运行库与 Intel OpenCL 驱动"))
-    if (devs.get("has_render_node") or devs.get("opencl_device")) and dnn is not None and hasattr(dnn, "DNN_TARGET_OPENCL"):
+    # OpenCV 5.x 新 DNN 引擎不支持 target 选择（setPreferableTarget 警告且
+    # 静默回退 CPU），OpenCL 后端此时是"假 GPU"，直接跳过；真 GPU 路径走 OpenVINO
+    cv2_major = int(str(getattr(cv2, "__version__", "0")).split(".")[0] or 0)
+    if cv2_major >= 5:
+        if mode in ("auto", "gpu") and (devs.get("has_render_node") or devs.get("opencl_device")):
+            reasons.append(("opencl", "OpenCV 5.x 新 DNN 引擎暂不支持 target 选择，"
+                            "OpenCL 后端实际仍在 CPU 执行（假 GPU），已跳过",
+                            "GPU 推理请使用 OpenVINO 后端"))
+    elif (devs.get("has_render_node") or devs.get("opencl_device")) and dnn is not None and hasattr(dnn, "DNN_TARGET_OPENCL"):
         try:
             if cv2.ocl.haveOpenCL():
                 cv2.ocl.setUseOpenCL(True)
@@ -356,6 +370,19 @@ def init_db():
       error TEXT DEFAULT '',
       duration REAL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS face_reviews(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      video_rel TEXT NOT NULL,
+      ts REAL DEFAULT 0,
+      snapshot TEXT DEFAULT '',
+      quality REAL DEFAULT 0,
+      embedding BLOB,
+      candidates TEXT DEFAULT '[]',
+      status TEXT DEFAULT 'pending',
+      resolved_pid INTEGER,
+      created_at INTEGER,
+      resolved_at INTEGER
+    );
     """)
     conn.commit()
     conn.close()
@@ -520,7 +547,8 @@ def _extract_frames(video_path, duration):
                             # 源文件局部损坏（如云端下载中断）时容忍坏块，尽力解出可用帧
                             "-err_detect", "ignore_err", "-fflags", "+genpts",
                             "-i", video_path,
-                            "-vf", f"fps={fps},scale=640:-2", "-q:v", "5",
+                            # 压到 640 宽会让人脸裁剪严重模糊，提高到 1280（不放大小源）
+                            "-vf", f"fps={fps},scale='min(iw,1280)':-2", "-q:v", "3",
                             os.path.join(tmpd, "f_%03d.jpg")],
                            capture_output=True, timeout=120)
         frames = sorted(os.listdir(tmpd))
@@ -577,18 +605,47 @@ def _match_pending_relaxed(conn, feat, thr):
 
 
 def _save_face_snapshot(img, box):
+    cv2 = _cv2()
+    x, y, w, h = [int(v) for v in box[:4]]
+    hgt, wid = img.shape[:2]
+    # 外扩 25% 边距保留发型/肩部语境，便于人工辨认
+    mx, my = int(w * 0.25), int(h * 0.25)
+    x, y = max(0, x - mx), max(0, y - my)
+    w, h = min(w + 2 * mx, wid - x), min(h + 2 * my, hgt - y)
+    if w <= 0 or h <= 0:
+        return None
+    crop = img[y:y + h, x:x + w]
+    # 小脸放大，避免缩略展示时糊成一团（插值不增加细节，但便于查看）
+    if crop.shape[0] < 100:
+        k = max(2, round(160 / crop.shape[0]))
+        crop = cv2.resize(crop, (crop.shape[1] * k, crop.shape[0] * k),
+                          interpolation=cv2.INTER_CUBIC)
+    d = os.path.join(_faces_root(), str(int(time.time() * 1000)))
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, "face.jpg")
+    cv2.imwrite(p, crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    return p
+
+
+def _face_clarity(img, box):
+    """评估人脸裁剪清晰度。返回 (是否可用, 清晰度因子 0~1, 相似度加权分)。
+    Laplacian 方差低说明运动模糊/离焦，这类面孔入库只会污染人脸库。"""
+    cv2 = _cv2()
     x, y, w, h = [int(v) for v in box[:4]]
     hgt, wid = img.shape[:2]
     x, y = max(0, x), max(0, y)
     w, h = min(w, wid - x), min(h, hgt - y)
-    if w <= 0 or h <= 0:
-        return None
+    if w < 40 or h < 40:  # 面孔太小，裁剪必然模糊
+        return False, 0.0
     crop = img[y:y + h, x:x + w]
-    d = os.path.join(_faces_root(), str(int(time.time() * 1000)))
-    os.makedirs(d, exist_ok=True)
-    p = os.path.join(d, "face.jpg")
-    _cv2().imwrite(p, crop)
-    return p
+    try:
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    except Exception:
+        return False, 0.0
+    blur_f = min(1.0, var / 150.0)
+    size_f = min(1.0, h / 100.0)
+    return var >= 30, blur_f * size_f
 
 
 # ---------------- 分析管线 ----------------
@@ -674,7 +731,9 @@ def analyze_video(rel, progress_cb=None):
                         conn.execute(
                             "UPDATE persons SET updated_at=? WHERE id=?", (now, pid))
                     else:
-                        unknown_feats.append((feat, ts, score, frow, img))
+                        ok_c, cf = _face_clarity(img, frow)
+                        if ok_c:  # 模糊/过小面孔不入库，避免污染人脸库
+                            unknown_feats.append((feat, ts, score * cf, frow, img))
         report("写入识别结果", 96)
         conn.commit()
     except InterruptedError:
@@ -691,34 +750,72 @@ def analyze_video(rel, progress_cb=None):
         conn.close()
         return cat
 
-    # 未知人脸 → 优先归并已有人员，其次放宽阈值归并待确认人员，最后才新建
+    # 未知人脸 → 优先归并已有人员，其次放宽阈值归并待确认人员；
+    # 库中已有已知人员时不再自动建档，改为进入人工确认队列（避免把 B 认成 A）
+    known_cnt = conn.execute(
+        "SELECT COUNT(*) c FROM persons WHERE status='known' AND merged_into IS NULL"
+    ).fetchone()["c"]
+    briefs = _person_briefs(conn)
+    borderline_thr = thr + 0.05   # 匹配成功但贴近阈值同样需要人工把关
+    review_pool = []  # 待确认面孔聚类池：同人跨帧合并，保留最清晰一帧
+
+    def queue_review(feat, ts, q, box, img):
+        for c in review_pool:
+            d = np.linalg.norm(feat) * np.linalg.norm(c["feat"])
+            if d and float(np.dot(feat, c["feat"]) / d) >= 0.70:
+                if q > c["q"]:
+                    c.update(feat=feat, ts=ts, q=q, box=box, img=img)
+                return True
+        review_pool.append({"feat": feat, "ts": ts, "q": q, "box": box, "img": img})
+        return True
+
     for feat, ts, q, box, img in unknown_feats:
         pid, sim, is_match = _match_person(conn, feat)
         if is_match and pid in matched:
             rec = matched[pid]
             rec[0], rec[1] = min(rec[0], ts), max(rec[1], ts)
             rec[2] = max(rec[2], sim)
-            continue
-        if is_match:  # 匹配到已有人员（含待确认）→ 追加样本
-            _add_sample(conn, pid, rel, ts, img, box, q, feat, now)
-            if _person_status(conn, pid) == "pending":
-                matched.setdefault(pid, [ts, ts, sim if sim > 0 else 0.0])
-            continue
-        rel_pid, rel_sim = _match_pending_relaxed(conn, feat, thr)
-        if rel_pid:  # 同一人不同角度 → 归并到已有待确认人员
-            _add_sample(conn, rel_pid, rel, ts, img, box, q, feat, now)
-            rec = matched.setdefault(rel_pid, [ts, ts, rel_sim])
-            rec[0], rec[1] = min(rec[0], ts), max(rec[1], ts)
-            rec[2] = max(rec[2], rel_sim)
-            continue
-        pid = conn.execute(
-            "INSERT INTO persons(name,status,created_at,updated_at) VALUES(?,?,?,?)",
-            (f"待确认人员_{now}", "pending", now, now)).lastrowid
-        _add_sample(conn, pid, rel, ts, img, box, q, feat, now)
-        matched[pid] = [ts, ts, sim if sim > 0 else 0.0]
+        elif is_match:  # 匹配到已有人员（含待确认）→ 追加样本
+            if _add_sample(conn, pid, rel, ts, img, box, q, feat, now):
+                if _person_status(conn, pid) == "pending":
+                    matched.setdefault(pid, [ts, ts, sim if sim > 0 else 0.0])
+        else:
+            rel_pid, rel_sim = _match_pending_relaxed(conn, feat, thr)
+            if rel_pid:  # 同一人不同角度 → 归并到已有待确认人员
+                if _add_sample(conn, rel_pid, rel, ts, img, box, q, feat, now):
+                    rec = matched.setdefault(rel_pid, [ts, ts, rel_sim])
+                    rec[0], rec[1] = min(rec[0], ts), max(rec[1], ts)
+                    rec[2] = max(rec[2], rel_sim)
+            elif known_cnt:
+                queue_review(feat, ts, q, box, img)  # 交给人工确认，不自动建档
+            else:  # 库里还没有已知人员：沿用自动建档
+                pid = conn.execute(
+                    "INSERT INTO persons(name,status,created_at,updated_at) VALUES(?,?,?,?)",
+                    (f"待确认人员_{now}", "pending", now, now)).lastrowid
+                _add_sample(conn, pid, rel, ts, img, box, q, feat, now)
+                matched[pid] = [ts, ts, sim if sim > 0 else 0.0]
+        if is_match and known_cnt and sim < borderline_thr:
+            queue_review(feat, ts, q, box, img)  # 勉强匹配也让人工复核
 
-    # 重分析时以本次结果为准：先清掉旧关联，避免错误匹配永久残留
+    # 重分析时以本次结果为准：先清掉旧关联与未处理的旧确认条目
     conn.execute("DELETE FROM video_person WHERE video_rel=?", (rel,))
+    for r in conn.execute(
+            "SELECT snapshot FROM face_reviews WHERE video_rel=? AND status='pending'",
+            (rel,)).fetchall():
+        _rm_review_snapshot(r["snapshot"])
+    conn.execute("DELETE FROM face_reviews WHERE video_rel=? AND status='pending'", (rel,))
+    for c in review_pool:
+        cands = _top_candidates(conn, c["feat"], briefs)
+        if not cands:
+            continue
+        snap = _save_face_snapshot(c["img"], c["box"]) or ""
+        conn.execute(
+            """INSERT INTO face_reviews(video_rel,ts,snapshot,quality,embedding,
+               candidates,status,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+            (rel, round(c["ts"], 2), snap, round(float(c["q"]), 3),
+             c["feat"].astype(np.float32).tobytes(),
+             json.dumps(cands, ensure_ascii=False), "pending", now))
+    new_reviews = len(review_pool)
     for pid, (fs, ls, cf) in matched.items():
         conn.execute(
             """INSERT INTO video_person(video_rel,person_id,confidence,match_type,
@@ -740,6 +837,13 @@ def analyze_video(rel, progress_cb=None):
         cat = "EMPTY"
     conn.commit()
     _mark(rel, cat, pcount, face_hits, frames, "", duration or 0)
+    if new_reviews:
+        try:
+            media.notify("info", "AI 人脸待确认",
+                         f"{rel} 检测到 {new_reviews} 个不明确面孔，"
+                         "请到「AI 识别 → 待确认面孔」确认归属", kind="ai")
+        except Exception:
+            pass
     conn.close()
 
     if cat == "EMPTY" and _conf("ai_recycle_empty", False):
@@ -766,6 +870,145 @@ def _add_sample(conn, pid, rel, ts, img, box, quality, feat, now):
            VALUES(?,?,?,?,?,?,?,?)""",
         (pid, rel, round(ts, 2), snap, round(float(quality), 3),
          feat.astype(np.float32).tobytes(), "sface_2021dec", now))
+    return True
+
+
+# ---------------- 模糊面孔人工确认 ----------------
+
+def _person_briefs(conn):
+    """全部人员简要信息：候选列表展示用。"""
+    rows = conn.execute(
+        """SELECT p.id, p.name, p.status,
+             (SELECT s.id FROM face_samples s WHERE s.person_id=p.id ORDER BY s.id LIMIT 1) sid
+           FROM persons p WHERE p.merged_into IS NULL""").fetchall()
+    return {r["id"]: {"name": r["name"], "status": r["status"], "sample_id": r["sid"]}
+            for r in rows}
+
+
+def _top_candidates(conn, feat, briefs, n=4):
+    """与面孔最相似的 n 个库内人员（已知优先展示）。"""
+    sims = []
+    for pid, emb, status in _known_embeddings(conn, include_pending=True):
+        d = np.linalg.norm(feat) * np.linalg.norm(emb)
+        if d:
+            sims.append((float(np.dot(feat, emb) / d), pid, status))
+    sims.sort(reverse=True)
+    return [{"pid": pid, "sim": round(sim, 4), "status": status,
+             "name": briefs.get(pid, {}).get("name", f"#{pid}"),
+             "sample_id": briefs.get(pid, {}).get("sample_id")}
+            for sim, pid, status in sims[:n]]
+
+
+def _rm_review_snapshot(snap):
+    """删除确认条目快照及其独享目录（.ai_faces/<ts>/face.jpg）。"""
+    if not snap:
+        return
+    try:
+        d = os.path.dirname(snap)
+        if os.path.isfile(snap) and os.path.basename(d) and ".ai_faces" in d:
+            os.remove(snap)
+            if not os.listdir(d):
+                shutil.rmtree(d, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def reviews_list(status="pending"):
+    conn = db()
+    rows = conn.execute(
+        """SELECT fr.*, v.category FROM face_reviews fr
+           LEFT JOIN video_ai v ON v.rel = fr.video_rel
+           WHERE fr.status=? ORDER BY fr.id DESC LIMIT 200""", (status,)).fetchall()
+    items = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["candidates"] = json.loads(d.get("candidates") or "[]")
+        except Exception:
+            d["candidates"] = []
+        items.append(d)
+    conn.close()
+    return items
+
+
+def reviews_pending_count():
+    conn = db()
+    n = conn.execute("SELECT COUNT(*) c FROM face_reviews WHERE status='pending'").fetchone()["c"]
+    conn.close()
+    return n
+
+
+def review_snapshot_b64(rid):
+    conn = db()
+    r = conn.execute("SELECT snapshot FROM face_reviews WHERE id=?", (rid,)).fetchone()
+    conn.close()
+    p = r["snapshot"] if r else None
+    if p and os.path.isfile(p):
+        with open(p, "rb") as f:
+            return base64.b64encode(f.read()).decode()
+    return None
+
+
+def resolve_review(rid, action="confirm", pid=None, name=None):
+    """确认/忽略一个待确认面孔。确认时指定已有人员或新建人员。
+
+    确认后：样本入库（verified=1）、关联到该录像、复核分类，条目标记已确认。
+    """
+    conn = db()
+    try:
+        r = conn.execute("SELECT * FROM face_reviews WHERE id=?", (rid,)).fetchone()
+        if not r:
+            raise ValueError("确认条目不存在")
+        now = int(time.time())
+        if action == "dismiss":
+            _rm_review_snapshot(r["snapshot"])
+            conn.execute("UPDATE face_reviews SET status='dismissed', resolved_at=? WHERE id=?",
+                         (now, rid))
+            conn.commit()
+            return {"ok": True, "action": "dismissed"}
+        if name and not pid:
+            pid = conn.execute(
+                "INSERT INTO persons(name,status,created_at,updated_at) VALUES(?,?,?,?)",
+                (name, "known", now, now)).lastrowid
+        if not pid:
+            raise ValueError("请选择归属人员或填写新人员名称")
+        if not conn.execute("SELECT 1 FROM persons WHERE id=? AND merged_into IS NULL",
+                            (pid,)).fetchone():
+            raise ValueError("目标人员不存在")
+        feat = np.frombuffer(r["embedding"], dtype=np.float32) if r["embedding"] else None
+        sim = 0.0
+        if feat is not None:
+            mean_emb = _person_mean_emb(conn, pid)
+            if mean_emb is not None and len(feat) == len(mean_emb):
+                d = np.linalg.norm(feat) * np.linalg.norm(mean_emb)
+                sim = float(np.dot(feat, mean_emb) / d) if d else 0.0
+            conn.execute(
+                """INSERT INTO face_samples(person_id,video_rel,ts,snapshot,quality,
+                   embedding,model_version,verified,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                (pid, r["video_rel"], r["ts"], r["snapshot"] or "", r["quality"],
+                 feat.astype(np.float32).tobytes(), "sface_2021dec", 1, now))
+        if not conn.execute("SELECT 1 FROM video_person WHERE video_rel=? AND person_id=?",
+                            (r["video_rel"], pid)).fetchone():
+            conn.execute(
+                """INSERT INTO video_person(video_rel,person_id,confidence,match_type,
+                   first_seen,last_seen) VALUES(?,?,?,?,?,?)""",
+                (r["video_rel"], pid, round(max(sim, 0.0), 4), "confirmed",
+                 r["ts"], r["ts"]))
+        conn.execute("UPDATE face_reviews SET status='confirmed', resolved_pid=?, resolved_at=? WHERE id=?",
+                     (pid, now, rid))
+        # 复核该录像分类：全部已知 → KNOWN，否则 MULTIPLE
+        sts = [x["status"] for x in conn.execute(
+            """SELECT p.status FROM video_person vp JOIN persons p ON p.id=vp.person_id
+               WHERE vp.video_rel=? AND p.merged_into IS NULL""", (r["video_rel"],)).fetchall()]
+        if sts:
+            conn.execute("UPDATE video_ai SET category=? WHERE rel=?",
+                         ("KNOWN" if all(s == "known" for s in sts) else "MULTIPLE",
+                          r["video_rel"]))
+        conn.commit()
+        return {"ok": True, "action": "confirmed", "pid": pid, "sim": round(sim, 4)}
+    finally:
+        conn.close()
 
 
 def _mark(rel, category, pcount, fcount, frames, error, duration):
