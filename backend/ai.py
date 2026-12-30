@@ -644,12 +644,17 @@ def _face_clarity(img, box):
     crop = img[y:y + h, x:x + w]
     try:
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        # 对比度门槛：暗光/欠曝面孔灰度方差极低，特征质量差必须排除
+        if float(gray.std()) < 28:
+            return False, 0.0
+        # 降噪后再测清晰度：暗光噪声会虚高 Laplacian 方差，让糊脸蒙混过关
+        gray = cv2.medianBlur(gray, 3)
         var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
     except Exception:
         return False, 0.0
-    blur_f = min(1.0, var / 150.0)
+    blur_f = min(1.0, var / 120.0)
     size_f = min(1.0, h / 100.0)
-    return var >= 30, blur_f * size_f
+    return var >= 25, blur_f * size_f
 
 
 # ---------------- 分析管线 ----------------
@@ -754,35 +759,46 @@ def analyze_video(rel, progress_cb=None):
         conn.close()
         return cat
 
-    # 未知人脸 → 优先归并已有人员，其次放宽阈值归并待确认人员；
-    # 库中已有已知人员时不再自动建档，改为进入人工确认队列（避免把 B 认成 A）
+    # 未知人脸统一走「先聚类、后入库」：同一人跨帧合并成一簇（模糊/侧脸导致
+    # 特征漂移，阈值放宽到 0.62），每簇只保留最清晰代表帧——样本与确认条目
+    # 都用代表帧，杜绝把一张糊脸单独建档、或用首帧糊图当人物头像
     known_cnt = conn.execute(
         "SELECT COUNT(*) c FROM persons WHERE status='known' AND merged_into IS NULL"
     ).fetchone()["c"]
     briefs = _person_briefs(conn)
     borderline_thr = thr + 0.05   # 匹配成功但贴近阈值同样需要人工把关
-    review_pool = []  # 待确认面孔聚类池：同人跨帧合并，保留最清晰一帧
 
-    def queue_review(feat, ts, q, box, img):
-        for c in review_pool:
-            d = np.linalg.norm(feat) * np.linalg.norm(c["feat"])
-            if d and float(np.dot(feat, c["feat"]) / d) >= 0.70:
-                if q > c["q"]:
-                    c.update(feat=feat, ts=ts, q=q, box=box, img=img)
-                return True
-        review_pool.append({"feat": feat, "ts": ts, "q": q, "box": box, "img": img})
-        return True
-
+    clusters = []
     for feat, ts, q, box, img in unknown_feats:
+        best = None
+        for c in clusters:
+            d = np.linalg.norm(feat) * np.linalg.norm(c["feat"])
+            sim = float(np.dot(feat, c["feat"]) / d) if d else -1.0
+            if sim >= 0.62 and (best is None or sim > best[1]):
+                best = (c, sim)
+        if best is not None:
+            c = best[0]
+            c["members"].append((feat, ts, q, box, img))
+            if q > c["q"]:
+                c.update(feat=feat, ts=ts, q=q, box=box, img=img)
+        else:
+            clusters.append({"feat": feat, "ts": ts, "q": q, "box": box,
+                             "img": img, "review": False})
+
+    for c in clusters:
+        feat, ts, q, box, img = c["feat"], c["ts"], c["q"], c["box"], c["img"]
         pid, sim, is_match = _match_person(conn, feat)
-        if is_match and pid in matched:
-            rec = matched[pid]
-            rec[0], rec[1] = min(rec[0], ts), max(rec[1], ts)
-            rec[2] = max(rec[2], sim)
-        elif is_match:  # 匹配到已有人员（含待确认）→ 追加样本
-            if _add_sample(conn, pid, rel, ts, img, box, q, feat, now):
+        if is_match:
+            # 匹配已有人员：每视频每人只补 1 张最清晰样本，不塞糊脸
+            if pid in matched:
+                rec = matched[pid]
+                rec[0], rec[1] = min(rec[0], ts), max(rec[1], ts)
+                rec[2] = max(rec[2], sim)
+            elif _add_sample(conn, pid, rel, ts, img, box, q, feat, now):
                 if _person_status(conn, pid) == "pending":
-                    matched.setdefault(pid, [ts, ts, sim if sim > 0 else 0.0])
+                    matched[pid] = [ts, ts, max(sim, 0.0)]
+            if known_cnt and sim < borderline_thr:
+                c["review"] = True   # 勉强匹配也让人工复核
         else:
             rel_pid, rel_sim = _match_pending_relaxed(conn, feat, thr)
             if rel_pid:  # 同一人不同角度 → 归并到已有待确认人员
@@ -791,15 +807,13 @@ def analyze_video(rel, progress_cb=None):
                     rec[0], rec[1] = min(rec[0], ts), max(rec[1], ts)
                     rec[2] = max(rec[2], rel_sim)
             elif known_cnt:
-                queue_review(feat, ts, q, box, img)  # 交给人工确认，不自动建档
-            else:  # 库里还没有已知人员：沿用自动建档
+                c["review"] = True   # 库里有已知人员：人工确认，不自动建档
+            else:  # 库里还没有已知人员：按簇自动建档（一簇=一人）
                 pid = conn.execute(
                     "INSERT INTO persons(name,status,created_at,updated_at) VALUES(?,?,?,?)",
                     (f"待确认人员_{now}", "pending", now, now)).lastrowid
                 _add_sample(conn, pid, rel, ts, img, box, q, feat, now)
                 matched[pid] = [ts, ts, sim if sim > 0 else 0.0]
-        if is_match and known_cnt and sim < borderline_thr:
-            queue_review(feat, ts, q, box, img)  # 勉强匹配也让人工复核
 
     # 重分析时以本次结果为准：先清掉旧关联与未处理的旧确认条目
     conn.execute("DELETE FROM video_person WHERE video_rel=?", (rel,))
@@ -808,7 +822,10 @@ def analyze_video(rel, progress_cb=None):
             (rel,)).fetchall():
         _rm_review_snapshot(r["snapshot"])
     conn.execute("DELETE FROM face_reviews WHERE video_rel=? AND status='pending'", (rel,))
-    for c in review_pool:
+    new_reviews = 0
+    for c in clusters:
+        if not c["review"]:
+            continue
         cands = _top_candidates(conn, c["feat"], briefs)
         if not cands:
             continue
@@ -819,7 +836,7 @@ def analyze_video(rel, progress_cb=None):
             (rel, round(c["ts"], 2), snap, round(float(c["q"]), 3),
              c["feat"].astype(np.float32).tobytes(),
              json.dumps(cands, ensure_ascii=False), "pending", now))
-    new_reviews = len(review_pool)
+        new_reviews += 1
     for pid, (fs, ls, cf) in matched.items():
         conn.execute(
             """INSERT INTO video_person(video_rel,person_id,confidence,match_type,
