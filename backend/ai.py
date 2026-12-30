@@ -52,6 +52,20 @@ MODELS = {
         ],
         "sha256": "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
         "min_size": 1_000_000,
+        "note": "仅用于人脸五点对齐（alignCrop），不再做特征提取",
+    },
+    "arcface": {
+        # insightface buffalo_s 包内的 MobileFaceNet（W600K 训练，512 维特征），
+        # 对监控小脸/侧脸/糊脸的区分度显著优于 SFace。
+        # 下载为官方 zip，运行时解压提取目标 onnx。
+        "file": "w600k_mbf.onnx",
+        "url": "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_s.zip",
+        "urls": [
+            "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_s.zip",
+            "https://ghfast.top/https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_s.zip",
+        ],
+        "sha256": "9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f",
+        "min_size": 10_000_000,
     },
 }
 
@@ -76,7 +90,15 @@ MODEL_DIR = os.environ.get("WB_MODEL_DIR") or (
     BUILTIN_MODEL_DIR if BUILTIN_READY else DATA_MODEL_DIR)
 
 
-_MATCH_THR_DEFAULT = 0.363   # SFace 余弦相似度官方默认阈值
+# ---- 相似度量表（ArcFace w600k_mbf，512 维余弦相似度）----
+# insightface 余弦验证的经验分布：同人跨帧通常 >0.5，异人通常 <0.4。
+# 换模型 = 换量表，以下阈值与旧 SFace（128 维）完全不同。
+MODEL_TAG = "arcface_mbf_w600k"   # 特征空间版本标记（样本迁移判断依据）
+_FEAT_DIM = 512
+_MATCH_THR_DEFAULT = 0.42         # 正式匹配阈值（保守值，可配置覆盖）
+_CLUSTER_THR = 0.50               # 未知人脸跨帧聚类
+_AUTO_THR_MIN = 0.52              # 自动挂样本最低置信
+_SECOND_THR_MIN = 0.38            # 视频级二次确认下限
 MAX_FRAMES = 30
 
 _state = {"downloading": False, "error": "", "done_at": 0}
@@ -174,7 +196,8 @@ def _probe_backend(bid, tid):
     t0 = time.perf_counter()
     if bid == "ov":
         try:
-            eng = ove.get_engine(MODEL_DIR, MODELS["yunet"]["file"], MODELS["sface"]["file"])
+            eng = ove.get_engine(MODEL_DIR, MODELS["yunet"]["file"],
+                                 MODELS["arcface"]["file"], feat_mode="arcface")
         except Exception as e:
             return False, 0, f"{type(e).__name__}: {str(e)[:1800]}"
         ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -184,7 +207,7 @@ def _probe_backend(bid, tid):
         res.check("ai", "openvino-crosscheck", "ok",
                   f"GPU/CPU 交叉校验通过（编译配置：{info.get('compile_config', '默认')}）："
                   f"YuNet 最大差 {info.get('yunet_gpu_cpu_max_diff', '—')}，"
-                  f"SFace 余弦 {info.get('sface_cosine', '—')}")
+                  f"ArcFace 余弦 {info.get('feat_cosine', '—')}")
         return True, ms, ""
     cv2 = _cv2()
     try:
@@ -449,6 +472,17 @@ def download_models():
                         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
                         with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
                             shutil.copyfileobj(r, f)
+                        if url.endswith(".zip"):
+                            # 压缩包源（insightface 官方发布形式）：解压提取目标 onnx
+                            import zipfile
+                            with zipfile.ZipFile(tmp) as z:
+                                inner = [n for n in z.namelist()
+                                         if n.endswith("/" + m["file"]) or n == m["file"]]
+                                if not inner:
+                                    raise IOError("压缩包内无目标模型 " + m["file"])
+                                with z.open(inner[0]) as src, open(tmp + ".x", "wb") as dst:
+                                    shutil.copyfileobj(src, dst)
+                            os.replace(tmp + ".x", tmp)
                         if os.path.getsize(tmp) < m["min_size"]:
                             raise IOError("文件不完整")
                         if m.get("sha256") and _sha256(tmp) != m["sha256"]:
@@ -491,11 +525,30 @@ def _safe_unlink(path):
         pass
 
 
+class _OvCpuFeat:
+    """OpenVINO CPU 特征提取（非 GPU 后端时使用）。
+    与 GPU 引擎共用同一份 ArcFace 模型与预处理，保证特征同一空间。"""
+
+    def __init__(self, model_path):
+        import openvino as ov
+        core = ov.Core()
+        self.model = core.compile_model(core.read_model(model_path), "CPU")
+        self._in = self.model.inputs[0].any_name
+        self._out = self.model.outputs[0].any_name
+
+    def feature(self, aligned):
+        b = aligned.astype(np.float32).transpose(2, 0, 1)[None][:, ::-1]  # BGR→RGB
+        b = (b - 127.5) / 127.5  # insightface ArcFace 标准预处理
+        out = self.model({self._in: np.ascontiguousarray(b)})[self._out]
+        return np.asarray(out, dtype=np.float32).flatten()
+
+
 def _detectors():
     """按当前后端构建推理器。返回 dict：
-    {"engine": "ov"|"cv2", "ov": 引擎, "yunet": 检测器, "sface": 对齐/特征器, "hog": 人体}
-    对齐（alignCrop）恒用 OpenCV CPU 实现，保证特征空间与既有样本库一致。
-    """
+    {"engine": "ov"|"cv2", "ov"/"feat": 特征引擎, "yunet": 检测器,
+     "sface": 对齐器(alignCrop 纯几何), "hog": 人体}
+    特征提取用 ArcFace w600k_mbf（512 维）；SFace 模型仅提供五点对齐，
+    其 112 对齐模板与 insightface ArcFace 标准模板一致，可安全复用。"""
     cv2 = _cv2()
     st = models_status()
     if not st["ready"]:
@@ -503,25 +556,17 @@ def _detectors():
     b = _active_backend()
     ym = os.path.join(MODEL_DIR, MODELS["yunet"]["file"])
     sm = os.path.join(MODEL_DIR, MODELS["sface"]["file"])
-    sface_cpu = None
-    # 仅在非默认后端时显式传 backend/target（默认 0/0 会触发 OpenCV 5.x 警告）
-    ids = {} if (not b.get("backend") and not b.get("target")) else \
-        {"backend_id": b["backend"], "target_id": b["target"]}
-    try:
-        sface_cpu = cv2.FaceRecognizerSF.create(sm, "", *ids.values()) if ids \
-            else cv2.FaceRecognizerSF.create(sm, "")
-        if b.get("engine") == "ov":
-            ov = ove.get_engine(MODEL_DIR, MODELS["yunet"]["file"], MODELS["sface"]["file"])
-            return {"engine": "ov", "ov": ov, "sface": sface_cpu, "hog": _hog()}
-        yunet = cv2.FaceDetectorYN.create(
-            ym, "", (320, 320), score_threshold=0.6,
-            nms_threshold=0.3, top_k=5000, **ids)
-    except (TypeError, cv2.error):
-        # 旧版 OpenCV 不支持显式 backend/target 参数
-        yunet = cv2.FaceDetectorYN.create(ym, "", (320, 320), score_threshold=0.6)
-        if sface_cpu is None:
-            sface_cpu = cv2.FaceRecognizerSF.create(sm, "")
-    return {"engine": "cv2", "yunet": yunet, "sface": sface_cpu, "hog": _hog()}
+    am = os.path.join(MODEL_DIR, MODELS["arcface"]["file"])
+    sface_cpu = cv2.FaceRecognizerSF.create(sm, "")   # 仅用 alignCrop（纯几何）
+    if b.get("engine") == "ov":
+        ov = ove.get_engine(MODEL_DIR, MODELS["yunet"]["file"],
+                            MODELS["arcface"]["file"], feat_mode="arcface")
+        return {"engine": "ov", "ov": ov, "sface": sface_cpu, "hog": _hog()}
+    yunet = cv2.FaceDetectorYN.create(
+        ym, "", (320, 320), score_threshold=0.6,
+        nms_threshold=0.3, top_k=5000)
+    return {"engine": "cv2", "yunet": yunet, "sface": sface_cpu,
+            "feat": _OvCpuFeat(am), "hog": _hog()}
 
 
 def _hog():
@@ -599,7 +644,7 @@ def _match_pending_relaxed(conn, feat, thr):
     thr*0.97，宁可多建一个待确认人员让人工确认，也不误并。
     返回 (person_id, sim) 或 (None, sim)。
     """
-    loose = max(0.34, thr * 0.97)
+    loose = max(0.40, thr * 0.97)
     rows = conn.execute(
         """SELECT p.id, s.embedding FROM persons p
            JOIN face_samples s ON s.person_id = p.id
@@ -673,6 +718,95 @@ def _face_clarity(img, box, min_size=40):
 
 # ---------------- 分析管线 ----------------
 
+_MIGRATED = False
+
+
+def _feat_from_snapshot(det, snap):
+    """从样本快照图重算特征（模型更换后的迁移）。失败返回 None。"""
+    cv2 = _cv2()
+    if not snap or not os.path.isfile(snap):
+        return None
+    img = cv2.imread(snap)
+    if img is None:
+        return None
+    h, w = img.shape[:2]
+    if det["engine"] == "ov":
+        faces = det["ov"].detect(img)
+    else:
+        det["yunet"].setInputSize((w, h))
+        _ok, faces = det["yunet"].detect(img)
+    if faces is None or not len(faces):
+        return None
+    row = max(faces, key=lambda r: float(r[2]) * float(r[3]))
+    try:
+        aligned = det["sface"].alignCrop(img, row)
+        feat = (det["ov"].feature(aligned) if det["engine"] == "ov"
+                else det["feat"].feature(aligned))
+    except Exception:
+        return None
+    return np.asarray(feat, dtype=np.float32).flatten()
+
+
+def migrate_embeddings(det):
+    """识别模型更换后（特征空间不兼容），用样本快照图重算全部 embedding。
+
+    - 快照可识别 → 重算并标记 MODEL_TAG，确认成果不丢；
+    - 快照丢失/无脸 → embedding 置空（不参与匹配，样本保留展示）；
+    - pending 确认条目同样迁移，无法迁移的直接清理。
+    幂等：本进程迁移过一次即跳过。完成后提醒重新分析全部录像。
+    """
+    global _MIGRATED
+    if _MIGRATED:
+        return
+    conn = db()
+    try:
+        stale_sql = """{tbl}
+                   WHERE {cond}"""
+        sample_cond = ("model_version IS NULL OR model_version != ? "
+                       "OR embedding IS NULL OR length(embedding) != ?")
+        stale_n = conn.execute(
+            "SELECT COUNT(*) c FROM face_samples WHERE " + sample_cond,
+            (MODEL_TAG, _FEAT_DIM * 4)).fetchone()["c"]
+        revs = conn.execute(
+            "SELECT id, snapshot FROM face_reviews WHERE status='pending'").fetchall()
+        rev_stale = [r for r in revs
+                     if not r["embedding"] or len(r["embedding"]) != _FEAT_DIM * 4]
+        if stale_n == 0 and not rev_stale:
+            _MIGRATED = True
+            return
+        human_log(f"检测到识别模型变更，迁移人脸特征: 样本 {stale_n} 条, 待确认 {len(rev_stale)} 条")
+        for r in conn.execute(
+                "SELECT id, snapshot FROM face_samples WHERE " + sample_cond,
+                (MODEL_TAG, _FEAT_DIM * 4)).fetchall():
+            f = _feat_from_snapshot(det, r["snapshot"])
+            if f is not None:
+                conn.execute(
+                    "UPDATE face_samples SET embedding=?, model_version=? WHERE id=?",
+                    (f.astype(np.float32).tobytes(), MODEL_TAG, r["id"]))
+            else:
+                conn.execute("UPDATE face_samples SET embedding=NULL WHERE id=?", (r["id"],))
+        for r in rev_stale:
+            f = _feat_from_snapshot(det, r["snapshot"])
+            if f is not None:
+                conn.execute("UPDATE face_reviews SET embedding=? WHERE id=?",
+                             (f.astype(np.float32).tobytes(), r["id"]))
+            else:
+                _rm_review_snapshot(r["snapshot"])
+                conn.execute("DELETE FROM face_reviews WHERE id=?", (r["id"],))
+        conn.commit()
+        _MIGRATED = True
+        try:
+            media.notify("info", "识别模型已升级",
+                         "特征模型已切换为 ArcFace（对监控小脸/侧脸更准），旧样本特征已自动迁移。"
+                         "建议到「AI 识别」对全部录像重新分析一遍，识别结果会明显变好。",
+                         kind="ai")
+        except Exception:
+            pass
+        human_log("人脸特征迁移完成")
+    finally:
+        conn.close()
+
+
 def analyze_video(rel, progress_cb=None):
     """分析单个录像并落库。返回分类；progress_cb(stage, pct) 用于上报实时进度。"""
     def report(stage, pct):
@@ -688,6 +822,7 @@ def analyze_video(rel, progress_cb=None):
     conn = db()
     try:
         det = _detectors()
+        migrate_embeddings(det)
     except RuntimeError as e:
         conn.close()
         _mark(rel, "ERROR", 0, 0, 0, str(e), 0)
@@ -739,10 +874,9 @@ def analyze_video(rel, progress_cb=None):
                     face_hits += 1
                     try:
                         aligned = det["sface"].alignCrop(img, frow)
-                        if det["engine"] == "ov":
-                            feat = np.asarray(det["ov"].feature(aligned), dtype=np.float32).flatten()
-                        else:
-                            feat = np.array(det["sface"].feature(aligned), dtype=np.float32).flatten()
+                        feat = (np.asarray(det["ov"].feature(aligned), dtype=np.float32).flatten()
+                                if det["engine"] == "ov"
+                                else np.asarray(det["feat"].feature(aligned), dtype=np.float32).flatten())
                     except Exception:
                         continue
                     # 清晰度先行：糊脸/低对比面孔的特征不可靠，既不能作为
@@ -776,7 +910,7 @@ def analyze_video(rel, progress_cb=None):
         return cat
 
     # 未知人脸统一走「先聚类、后入库」：同一人跨帧合并成一簇（模糊/侧脸导致
-    # 特征漂移，阈值放宽到 0.62），每簇只保留最清晰代表帧——样本与确认条目
+    # ArcFace 余弦量表：同人跨帧通常 >0.5，异人通常 <0.4），每簇只保留最清晰代表帧——样本与确认条目
     # 都用代表帧，杜绝把一张糊脸单独建档、或用首帧糊图当人物头像
     known_cnt = conn.execute(
         "SELECT COUNT(*) c FROM persons WHERE status='known' AND merged_into IS NULL"
@@ -785,7 +919,7 @@ def analyze_video(rel, progress_cb=None):
     # 自动挂样本的高门槛：监控场景侧脸/糊脸下，不同人的余弦相似度 0.4~0.5
     # 很常见，只过正式阈值（0.363）就把样本挂到已知人员名下，等于把别人
     # 挂到本人头上——挂错的样本会污染均值向量，让后续匹配滚雪球式恶化
-    auto_thr = max(thr + 0.12, 0.48)
+    auto_thr = max(thr + 0.10, _AUTO_THR_MIN)
 
     # 重分析时以本次结果为准：清掉该视频的旧关联、自动样本与未处理确认条目。
     # 人工确认入库的样本（verified=1）是持久资产，一律保留——只清自动产物，
@@ -814,7 +948,7 @@ def analyze_video(rel, progress_cb=None):
         for c in clusters:
             d = np.linalg.norm(feat) * np.linalg.norm(c["feat"])
             sim = float(np.dot(feat, c["feat"]) / d) if d else -1.0
-            if sim >= 0.62 and (best is None or sim > best[1]):
+            if sim >= _CLUSTER_THR and (best is None or sim > best[1]):
                 best = (c, sim)
         if best is not None:
             c = best[0]
@@ -873,7 +1007,7 @@ def analyze_video(rel, progress_cb=None):
             if len(mem) == len(mean):
                 denom = float(np.linalg.norm(mean) * np.linalg.norm(mem))
                 sim2 = float(np.dot(mean, mem) / denom) if denom else 0.0
-                ok = sim2 >= max(0.30, thr * 0.88)
+                ok = sim2 >= max(_SECOND_THR_MIN, thr * 0.88)
         if ok and len(feats) == 1 and cf < thr + 0.06:
             ok = False  # 单帧弱证据不可靠
         if ok:
@@ -959,7 +1093,7 @@ def _add_sample(conn, pid, rel, ts, img, box, quality, feat, now):
            embedding,model_version,created_at)
            VALUES(?,?,?,?,?,?,?,?)""",
         (pid, rel, round(ts, 2), snap, round(float(quality), 3),
-         feat.astype(np.float32).tobytes(), "sface_2021dec", now))
+         feat.astype(np.float32).tobytes(), MODEL_TAG, now))
     return True
 
 
@@ -1077,7 +1211,7 @@ def resolve_review(rid, action="confirm", pid=None, name=None):
                    embedding,model_version,verified,created_at)
                    VALUES(?,?,?,?,?,?,?,?,?)""",
                 (pid, r["video_rel"], r["ts"], r["snapshot"] or "", r["quality"],
-                 feat.astype(np.float32).tobytes(), "sface_2021dec", 1, now))
+                 feat.astype(np.float32).tobytes(), MODEL_TAG, 1, now))
         if not conn.execute("SELECT 1 FROM video_person WHERE video_rel=? AND person_id=?",
                             (r["video_rel"], pid)).fetchone():
             conn.execute(
@@ -1170,7 +1304,7 @@ def update_person(pid, name=None, status=None, note=None):
         if row:
             # 重名不等于同一人：先校验人脸相似度，差异过大只改名不合并
             ea, eb = _person_mean_emb(conn, pid), _person_mean_emb(conn, row["id"])
-            thr = max(0.32, float(_conf("ai_match_threshold", _MATCH_THR_DEFAULT)) * 0.85)
+            thr = max(0.38, float(_conf("ai_match_threshold", _MATCH_THR_DEFAULT)) * 0.85)
             sim = -1.0
             if ea is not None and eb is not None:
                 denom = float(np.linalg.norm(ea) * np.linalg.norm(eb))
@@ -1240,7 +1374,7 @@ def merge_same_names():
 
     返回 {"merged": [{src,dst,name}], "skipped": [...]}。
     """
-    thr = max(0.32, float(_conf("ai_match_threshold", _MATCH_THR_DEFAULT)) * 0.92)
+    thr = max(0.40, float(_conf("ai_match_threshold", _MATCH_THR_DEFAULT)) * 0.92)
     conn = db()
     groups = conn.execute(
         """SELECT name, COUNT(*) n, MIN(id) keep FROM persons

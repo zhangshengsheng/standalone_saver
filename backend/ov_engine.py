@@ -127,7 +127,7 @@ def available():
     if not ok:
         return False, f"未安装 openvino 运行库：{ver}"
     from . import ai as _ai  # 循环引用延迟到函数内
-    for key in ("yunet", "sface"):
+    for key in ("yunet", "arcface"):
         p = os.path.join(_ai.MODEL_DIR, _ai.MODELS[key]["file"])
         if not os.path.isfile(p):
             return False, f"缺少模型文件 {os.path.basename(p)}"
@@ -137,9 +137,12 @@ def available():
 class OvEngine:
     """一次编译、多线程复用的 OpenVINO 推理引擎。"""
 
-    def __init__(self, model_dir, yunet_file, sface_file, device="GPU"):
+    def __init__(self, model_dir, yunet_file, sface_file, device="GPU", feat_mode="sface"):
+        """feat_mode: "sface"（OpenCV Zoo，RGB 0-255 不归一化）或
+        "arcface"（insightface，RGB (x-127.5)/127.5）。对齐模板两者一致。"""
         import openvino as ov
         self.device = device
+        self.feat_mode = feat_mode
         self.ov_version = getattr(ov, "__version__", "")
         core = ov.Core()
         try:
@@ -284,10 +287,14 @@ class OvEngine:
         return np.ascontiguousarray(blob), scale
 
     @staticmethod
-    def _prep_feat(aligned):
-        """112x112 BGR 对齐图 → NCHW float32 RGB（blobFromImage swapRB=true, scale=1）。"""
+    def _prep_feat(aligned, feat_mode="sface"):
+        """112x112 BGR 对齐图 → NCHW float32。
+        sface: RGB 0-255 不归一化（blobFromImage swapRB=true, scale=1）；
+        arcface: RGB (x-127.5)/127.5（insightface 标准预处理）。"""
         b = aligned.astype(np.float32).transpose(2, 0, 1)[None]  # (1,3,H,W) BGR
-        b = b[:, ::-1, :, :]  # BGR → RGB（等价 blobFromImage swapRB=true，注意反转通道轴）
+        b = b[:, ::-1, :, :]  # BGR → RGB
+        if feat_mode == "arcface":
+            b = (b - 127.5) / 127.5
         return np.ascontiguousarray(b)
 
     # ---------- YuNet 解码（对齐 face_detect.cpp postProcess） ----------
@@ -370,8 +377,8 @@ class OvEngine:
         return faces
 
     def feature(self, aligned):
-        """112x112 BGR 对齐图 → 128 维 float32 特征。"""
-        blob = self._prep_feat(aligned)
+        """112x112 BGR 对齐图 → 特征向量（SFace 128 维 / ArcFace 512 维）。"""
+        blob = self._prep_feat(aligned, self.feat_mode)
         req = self._req(self.sface_gpu)
         out = req.infer({self._sface_in: blob})[self._sface_out]
         return np.asarray(out, dtype=np.float32).flatten()
@@ -408,21 +415,31 @@ class OvEngine:
         info["yunet_gpu_cpu_max_diff"] = round(max_diff, 5)
         if max_diff > _FP16_TOL:
             reasons.append(f"YuNet GPU/CPU 输出差异 {max_diff:.4f} 超限（疑似 #36831 乱码）")
-        # 2) SFace GPU vs OpenCV CPU（端到端特征一致）
+        # 2) 特征模型 GPU vs CPU（端到端特征一致）
+        #    sface 模式额外与 OpenCV CPU 实现对照（校验预处理正确性）；
+        #    arcface 模式与 OpenVINO CPU 对照（OpenCV 不支持 ArcFace）。
         img = rng.randint(0, 256, (_FEAT_SIZE, _FEAT_SIZE, 3), dtype=np.uint8)
         feat_g = self.feature(img)
-        import cv2
-        sf = cv2.FaceRecognizerSF.create(
-            os.path.join(self.model_dir, self.sface_file), "", 0, 0)  # CPU
-        feat_c = np.array(sf.feature(img), dtype=np.float32).flatten()
+        if self.feat_mode == "sface":
+            import cv2
+            sf = cv2.FaceRecognizerSF.create(
+                os.path.join(self.model_dir, self.sface_file), "", 0, 0)  # CPU
+            feat_c = np.array(sf.feature(img), dtype=np.float32).flatten()
+            tag = "SFace"
+        else:
+            req_c = self._req(self._cpu_models()[1])
+            feat_c = np.asarray(req_c.infer(
+                {self._sface_in: self._prep_feat(img, "arcface")})[self._sface_out],
+                dtype=np.float32).flatten()
+            tag = "ArcFace"
         denom = float(np.linalg.norm(feat_g) * np.linalg.norm(feat_c))
         sim = float(np.dot(feat_g, feat_c) / denom) if denom else -1.0
-        info["sface_cosine"] = round(sim, 5)
-        info["sface_norm"] = round(float(np.linalg.norm(feat_g)), 4)
+        info["feat_cosine"] = round(sim, 5)
+        info["feat_norm"] = round(float(np.linalg.norm(feat_g)), 4)
         if not np.isfinite(feat_g).all() or np.max(np.abs(feat_g)) > 100:
-            reasons.append("SFace GPU 特征存在异常值（疑似 #36831 乱码）")
+            reasons.append(f"{tag} GPU 特征存在异常值（疑似 #36831 乱码）")
         elif sim < 0.99:
-            reasons.append(f"SFace GPU/CPU 特征余弦相似度 {sim:.4f} < 0.99")
+            reasons.append(f"{tag} GPU/CPU 特征余弦相似度 {sim:.4f} < 0.99")
         if reasons:
             return False, info, reasons
         info["yunet_score_note"] = "静态 shape + GPU/CPU 交叉校验通过"
@@ -437,8 +454,9 @@ def _resize(img, w, h):
     return cv2.resize(img, (max(1, w), max(1, h)), interpolation=cv2.INTER_AREA)
 
 
-def get_engine(model_dir, yunet_file, sface_file, refresh=False):
-    """获取（并缓存）已编译引擎；refresh=True 时强制重建。"""
+def get_engine(model_dir, yunet_file, sface_file, refresh=False, feat_mode="sface"):
+    """获取（并缓存）已编译引擎；refresh=True 时强制重建。
+    sface_file 参数即特征模型文件（可为 SFace 或 ArcFace onnx）。"""
     global _engine
     with _engine_lock:
         if _engine is not None and not refresh:
@@ -449,7 +467,8 @@ def get_engine(model_dir, yunet_file, sface_file, refresh=False):
             except Exception:
                 pass
             _engine = None
-        eng = OvEngine(model_dir, yunet_file, sface_file, device="GPU")
+        eng = OvEngine(model_dir, yunet_file, sface_file, device="GPU",
+                       feat_mode=feat_mode)
         eng.model_dir = model_dir
         eng.sface_file = sface_file
         ok, info, reasons = eng.probe()
@@ -474,10 +493,11 @@ def drop_engine():
             _engine = None
 
 
-def probe_report(model_dir, yunet_file, sface_file):
+def probe_report(model_dir, yunet_file, sface_file, feat_mode="sface"):
     """独立探测（不缓存），返回 (ok, info, reasons)；供状态接口调用。"""
     try:
-        eng = OvEngine(model_dir, yunet_file, sface_file, device="GPU")
+        eng = OvEngine(model_dir, yunet_file, sface_file, device="GPU",
+                       feat_mode=feat_mode)
         eng.model_dir = model_dir
         eng.sface_file = sface_file
         return eng.probe()
