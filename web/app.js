@@ -2485,8 +2485,10 @@ const AiView = {
           <div style="display:flex;flex-wrap:wrap;gap:8px">
             <div v-for="s in p.samples" :key="s.id" style="width:88px;text-align:center">
               <img :src="'/api/ai/snapshot?sample_id=' + s.id"
-                   style="width:88px;height:88px;object-fit:cover;border-radius:8px;background:#131a29" />
-              <div style="font-size:11px;color:#8b98ad;margin-top:2px">质量 {{ s.quality }}</div>
+                   style="width:88px;height:88px;object-fit:cover;border-radius:8px;background:#131a29;cursor:pointer"
+                   title="点击定位到视频对应时间点"
+                   @click="openPlayer(s.video_rel, s.ts)" />
+              <div style="font-size:11px;color:#8b98ad;margin-top:2px">{{ fmtTs(s.ts) }} · 质量 {{ s.quality }}</div>
               <el-button size="small" type="danger" text @click="delSample(s)">删除</el-button>
             </div>
           </div>
@@ -2523,9 +2525,11 @@ const AiView = {
             <div style="display:flex;flex-wrap:wrap;gap:10px">
               <div v-for="s in detailDlg.samples" :key="s.id" style="width:120px">
                 <img :src="'/api/ai/snapshot?sample_id=' + s.id"
-                     style="width:120px;height:120px;object-fit:cover;border-radius:10px;background:#131a29"
-                     onerror="this.style.opacity=.2" />
-                <div style="font-size:11px;color:#8b98ad;margin-top:3px">质量 {{ s.quality }}</div>
+                     style="width:120px;height:120px;object-fit:cover;border-radius:10px;background:#131a29;cursor:pointer"
+                     title="点击定位到视频对应时间点"
+                     onerror="this.style.opacity=.2"
+                     @click="openPlayer(s.video_rel, s.ts)" />
+                <div style="font-size:11px;color:#8b98ad;margin-top:3px">{{ fmtTs(s.ts) }} · 质量 {{ s.quality }}</div>
                 <el-button size="small" type="danger" plain style="margin-top:3px" @click="delSample(s)">删除样本</el-button>
               </div>
             </div>
