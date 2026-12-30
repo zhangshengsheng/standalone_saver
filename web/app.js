@@ -1327,7 +1327,7 @@ const SettingsView = {
         Object.assign(cfg, d.config);
         if (cfg.transcode_mode === 'software') cfg.transcode_mode = 'cpu';
         info.value = { ...d.config, version: d.version, encoder: d.encoder,
-                       transcode: d.transcode, engine: d.engine };
+                       transcode: d.transcode, engine: d.engine, gpu: d.gpu };
         mi.value = d.mi;
       } catch (e) { ElMessage.error(e.message); }
     }
@@ -1394,6 +1394,7 @@ const SettingsView = {
     <div class="page-head">
       <div><div class="title">系统设置</div><div class="desc">系统信息、存储目录、通知与安全设置</div></div>
     </div>
+    <gpu-alert-box :gpu="info && info.gpu" @refresh="load" />
     <div class="two-col">
       <div class="panel panel-pad">
         <div class="panel-title"><span class="bar"></span>基础配置</div>
@@ -1490,7 +1491,7 @@ const SettingsView = {
               </el-radio-group>
               <div style="color:#9aa8c0;font-size:12px;margin-top:4px">
                 当前生效：<b>{{ info && info.engine && info.engine.ai ? info.engine.ai.backend : '—' }}</b>
-                <span v-if="info && info.engine && info.engine.ai && info.engine.ai.fallback" style="color:#ffcf8a">（GPU 不可用，已回退 CPU）</span>
+                <span v-if="info && info.engine && info.engine.ai && info.engine.ai.fallback" style="color:#ff9aab">（GPU 调用失败，已回退 CPU · 详见上方告警）</span>
                 <span>· OpenCV 推理不支持时会安全回退 CPU</span>
               </div>
             </el-form-item>
@@ -1603,6 +1604,76 @@ const LogsView = {
 };
 
 /* ---------------- 任务进度 ---------------- */
+/* GPU 异常提醒与诊断明细（任务进度 / 系统设置 / AI 页共用） */
+const GpuAlertBox = {
+  props: { gpu: { type: Object, default: null }, compact: { type: Boolean, default: false } },
+  emits: ['refresh'],
+  setup(props, { emit }) {
+    const busy = ref(false);
+    const showChecks = ref(false);
+    const issues = computed(() => (props.gpu && props.gpu.issues) || []);
+    const checks = computed(() => (props.gpu && props.gpu.checks) || []);
+    async function redetect() {
+      busy.value = true;
+      try {
+        const d = await api('/api/gpu/diagnostics?refresh=1');
+        if (d.issues && d.issues.length) {
+          ElMessage.warning('GPU 检测完成，仍有 ' + d.issues.length + ' 项异常，详见下方原因');
+        } else {
+          ElMessage.success('GPU 检测完成，当前无异常');
+        }
+        emit('refresh', d);
+      } catch (e) { ElMessage.error(e.message); }
+      finally { busy.value = false; }
+    }
+    async function clear() {
+      try {
+        await api('/api/gpu/alerts/clear', { method: 'POST', body: {} });
+        ElMessage.success('已清除 GPU 告警记录');
+        emit('refresh');
+      } catch (e) { ElMessage.error(e.message); }
+    }
+    const statusColor = { ok: '#6ee7c2', warn: '#ffcf8a', error: '#ff9aab' };
+    const statusText = { ok: '正常', warn: '警告', error: '失败' };
+    return { busy, showChecks, issues, checks, redetect, clear, statusColor, statusText };
+  },
+  template: `
+  <div v-if="issues.length || (!compact && checks.length)" style="margin-bottom:16px">
+    <div v-if="issues.length" style="border:1px solid rgba(255,154,171,.45);background:rgba(255,154,171,.10);border-radius:10px;padding:12px 14px">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+        <span style="color:#ff9aab;font-weight:600;font-size:14px">
+          <el-icon><WarningFilled /></el-icon> GPU 调用异常（{{ issues.length }}）
+        </span>
+        <span style="color:var(--text-3);font-size:12px">问题原因已同步推送到「消息通知」与容器日志</span>
+        <span style="margin-left:auto;display:flex;gap:8px">
+          <el-button size="small" type="warning" plain :loading="busy" @click="redetect">重新检测 GPU</el-button>
+          <el-button size="small" plain @click="clear">清除告警</el-button>
+        </span>
+      </div>
+      <div v-for="x in issues" :key="x.code" style="border-top:1px solid rgba(255,154,171,.2);padding:8px 0;font-size:12px;line-height:1.7">
+        <div>
+          <span :style="{color: x.level === 'error' ? '#ff9aab' : '#ffcf8a', fontWeight: 600}">{{ x.title }}</span>
+          <span style="color:var(--text-3);margin-left:8px">{{ x.source === 'ai' ? 'AI 推理' : '视频转码' }} · {{ x.time }} · 发生 {{ x.count || 1 }} 次</span>
+        </div>
+        <div style="color:var(--text-2)">原因：{{ x.reason }}</div>
+        <div v-if="x.detail" style="color:#ffb3c0;word-break:break-all">详情：{{ x.detail }}</div>
+        <div v-if="x.hint" style="color:#9aa8c0">建议：{{ x.hint }}</div>
+      </div>
+    </div>
+    <details v-if="!compact && checks.length" :open="issues.length > 0" style="margin-top:8px">
+      <summary style="cursor:pointer;color:var(--text-3);font-size:12px;padding:4px 0">查看 GPU / 编码器检测明细（{{ checks.length }} 项）</summary>
+      <div style="border:1px solid var(--border);border-radius:10px;padding:8px 12px;margin-top:6px">
+        <div v-for="(c,i) in checks" :key="i" style="font-size:12px;line-height:1.7;padding:4px 0;border-top:1px solid var(--border)">
+          <span :style="{color: statusColor[c.status] || '#8b98ad', fontWeight: 600}">[{{ statusText[c.status] || c.status }}]</span>
+          <span style="color:var(--text-2);margin:0 8px">{{ (c.source === 'ai' ? 'AI' : c.source === 'device' ? '设备' : '转码') + ' · ' + c.name }}</span>
+          <span style="color:var(--text-3)">{{ c.detail }}</span>
+          <span v-if="c.hint" style="color:#9aa8c0"> · {{ c.hint }}</span>
+        </div>
+      </div>
+    </details>
+  </div>`,
+};
+
 const ProgressView = {
   setup() {
     const data = ref(null);
@@ -1673,6 +1744,8 @@ const ProgressView = {
       </div>
     </div>
 
+    <gpu-alert-box :gpu="data && data.gpu" @refresh="load" />
+
     <div v-for="p in panels" :key="p.key" class="panel panel-pad" style="margin-bottom:16px">
       <div class="panel-title" style="flex-wrap:wrap;gap:8px">
         <span class="bar"></span>{{ p.title }}
@@ -1681,7 +1754,7 @@ const ProgressView = {
           <span v-if="p.info" style="color:var(--text-3);font-size:12px;font-weight:400">
             {{ (p.info.device || 'cpu').toUpperCase() }} · {{ p.info.encoder || p.info.backend || '—' }}
             · 并发 {{ p.info.workers }} · CPU 线程 {{ p.info.cpu_threads }}
-            <span v-if="p.info.fallback" style="color:#ffcf8a">（GPU 不可用，已回退 CPU）</span>
+            <span v-if="p.info.fallback" style="color:#ff9aab">（GPU 调用失败，已回退 CPU · 原因见上方告警）</span>
           </span>
           <el-button size="small" type="warning" plain
                      @click="control(p.key, (data && data.paused && data.paused[p.key]) ? 'resume' : 'pause')">
@@ -1978,6 +2051,8 @@ const AiView = {
         <el-button circle @click="load"><el-icon><Refresh /></el-icon></el-button>
       </div>
     </div>
+
+    <gpu-alert-box :gpu="st && st.gpu" compact @refresh="load" />
 
     <template v-if="st">
       <div class="ai-tabs">
@@ -2436,4 +2511,5 @@ for (const [name, comp] of Object.entries(ElementPlusIconsVue)) {
   app.component(name, comp);
 }
 app.component('player-dialog', PlayerDialog);
+app.component('gpu-alert-box', GpuAlertBox);
 app.mount('#app');

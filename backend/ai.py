@@ -113,7 +113,7 @@ def _cv2():
 
 
 def _available_backends():
-    """按优先级列出可尝试的推理后端（CUDA → OpenCL → CPU）。
+    """按优先级列出可尝试的推理后端（CUDA → OpenCL → CPU）及跳过原因。
 
     只有真实存在 GPU 设备与驱动时才加入 GPU 候选，避免新版 OpenCV
     忽略 backend 参数后仍误报 GPU 执行。
@@ -122,13 +122,17 @@ def _available_backends():
     dnn = getattr(cv2, "dnn", None)
     devs = res.gpu_devices()
     out = []
+    reasons = []
     cuda_ready = False
     if devs.get("nvidia"):
         try:
             cuda = getattr(cv2, "cuda", None)
             cuda_ready = bool(cuda and cuda.getCudaEnabledDeviceCount() > 0)
-        except Exception:
-            cuda_ready = False
+            if not cuda_ready:
+                reasons.append(("cuda", "OpenCV 未编译 CUDA 支持或 CUDA 设备不可用",
+                                "需 CUDA 版 opencv 与 nvidia-container-toolkit"))
+        except Exception as e:
+            reasons.append(("cuda", f"CUDA 初始化异常：{type(e).__name__}: {str(e)[:160]}", ""))
     if cuda_ready and dnn is not None and hasattr(dnn, "DNN_BACKEND_CUDA") and hasattr(dnn, "DNN_TARGET_CUDA"):
         out.append((dnn.DNN_BACKEND_CUDA, dnn.DNN_TARGET_CUDA, "cuda", "gpu"))
     if (devs.get("has_render_node") or devs.get("opencl_device")) and dnn is not None and hasattr(dnn, "DNN_TARGET_OPENCL"):
@@ -136,15 +140,21 @@ def _available_backends():
             if cv2.ocl.haveOpenCL():
                 cv2.ocl.setUseOpenCL(True)
                 out.append((dnn.DNN_BACKEND_OPENCV, dnn.DNN_TARGET_OPENCL, "opencl", "gpu"))
-        except Exception:
-            pass
+            else:
+                reasons.append(("opencl", "OpenCV 未检测到可用 OpenCL 设备",
+                                "请映射 /dev/dri 并确认 Intel GPU 驱动"))
+        except Exception as e:
+            reasons.append(("opencl", f"OpenCL 初始化异常：{type(e).__name__}: {str(e)[:160]}", ""))
+    elif not devs.get("has_render_node"):
+        reasons.append(("opencl", "未找到 /dev/dri/renderD*，容器未映射核显",
+                        "docker-compose.yml 取消 - /dev/dri:/dev/dri 注释后重启"))
     out.append((getattr(dnn, "DNN_BACKEND_OPENCV", 0),
                 getattr(dnn, "DNN_TARGET_CPU", 0), "cpu", "cpu"))
-    return out
+    return out, reasons
 
 
 def _probe_backend(bid, tid):
-    """用真实模型做一次推理实测，返回 (是否可用, 耗时毫秒)。
+    """用真实模型做一次推理实测，返回 (是否可用, 耗时毫秒, 失败原因)。
 
     仅检测到 GPU 设备不代表模型算子都支持：必须实际加载模型并执行推理，
     检查输出无异常后才认定该后端可用。
@@ -163,36 +173,63 @@ def _probe_backend(bid, tid):
         _ok, faces = yunet.detect(np.zeros((320, 320, 3), dtype=np.uint8))
         # 空白图允许无人脸（faces is None 或形状合法），但不能抛异常或返回非法结构
         if faces is not None and len(faces.shape) != 2:
-            return False, 0
-        return True, round((time.perf_counter() - t0) * 1000, 1)
-    except Exception:
-        return False, 0
+            return False, 0, "模型输出结构异常（非二维矩阵）"
+        return True, round((time.perf_counter() - t0) * 1000, 1), ""
+    except Exception as e:
+        return False, 0, f"{type(e).__name__}: {str(e)[:220]}"
 
 
 def _active_backend(refresh=False):
-    """返回当前生效的 AI 推理后端（含真实探测耗时与设备信息）。"""
+    """返回当前生效的 AI 推理后端（含真实探测耗时、设备信息与失败原因）。"""
     global _BACKEND_CACHE
     mode = str(CONF.get("ai_backend") or "auto").lower()
     if _BACKEND_CACHE is not None and not refresh and _BACKEND_CACHE["mode"] == mode:
         return _BACKEND_CACHE
     st = models_status()
-    candidates = _available_backends()
+    res.diagnose_devices()
+    candidates, reasons = _available_backends()
     if mode == "cpu":
         candidates = [c for c in candidates if c[3] == "cpu"]
     chosen = None
     probe_ms = 0
+    failures = list(reasons)
     if st["ready"]:
         for bid, tid, label, device in candidates:
-            ok, ms = _probe_backend(bid, tid)
+            ok, ms, err = _probe_backend(bid, tid)
+            res.check("ai", label, "ok" if ok else "error",
+                      f"真实模型推理实测 {'通过' if ok else '失败'}，{ms} ms" if ok
+                      else f"真实模型推理实测失败：{err}",
+                      "" if ok else "将按配置回退 CPU 推理")
             if ok:
                 chosen = (bid, tid, label, device)
                 probe_ms = ms
+                res.resolve_issue("ai_gpu_unavailable")
                 break
+            if device == "gpu":
+                failures.append((label, f"{label} 模型实测失败：{err}",
+                                 "模型算子可能不被该 GPU 后端支持，已安全回退 CPU"))
+    elif mode in ("gpu", "auto") and (res.gpu_devices().get("has_render_node") or res.gpu_devices().get("nvidia")):
+        failures.append(("models", "AI 模型未就绪，尚无法执行 GPU 推理实测", "请确认镜像内置模型完整"))
+
     if chosen is None:
         bid, tid, label, device = candidates[-1]
         chosen = (bid, tid, label, device)
     bid, tid, label, device = chosen
     devs = res.gpu_devices()
+
+    if device != "gpu" and mode in ("gpu", "auto") and failures:
+        detail = "；".join(f"{n}: {r} {h}".strip() for n, r, h in failures)
+        hint = "；".join(dict.fromkeys(h for _, _, h in failures if h))
+        res.record_issue("ai", "ai_gpu_unavailable",
+                         "AI GPU 推理调用失败，已回退 CPU" if mode == "gpu"
+                         else "AI GPU 推理不可用，已使用 CPU",
+                         "GPU 未能通过真实模型推理验证" if mode == "gpu"
+                         else "检测到 GPU 设备但推理后端不可用",
+                         detail=detail[:400], hint=hint[:300] or "请检查 /dev/dri 映射与 OpenCL 驱动",
+                         level="error" if mode == "gpu" else "warning")
+    else:
+        res.resolve_issue("ai_gpu_unavailable")
+
     _BACKEND_CACHE = {
         "backend": bid, "target": tid, "label": label, "device": device,
         "mode": mode, "fallback": mode == "gpu" and device != "gpu",
@@ -200,7 +237,9 @@ def _active_backend(refresh=False):
         "gpu_device": devs.get("opencl_device") or (
             "renderD128" if devs.get("has_render_node") else ""),
         "dri_ready": devs.get("has_render_node", False),
+        "reasons": [f"{n}: {r}" for n, r, _ in failures],
         "workers": _ai_workers(), "cpu_threads": _ai_threads(),
+        "issues": res.issues("ai"),
     }
     return _BACKEND_CACHE
 
@@ -208,7 +247,13 @@ def _active_backend(refresh=False):
 def sync_workers():
     """配置变更后调用，动态调整 AI 并发线程数与 OpenCV 线程数。"""
     global _BACKEND_CACHE
-    _BACKEND_CACHE = None
+    mode = str(CONF.get("ai_backend") or "auto").lower()
+    if _BACKEND_CACHE is not None and _BACKEND_CACHE.get("mode") == mode:
+        # 仅并发数/线程数变化时不重复做 GPU 实测，避免刷屏
+        _BACKEND_CACHE["workers"] = _ai_workers()
+        _BACKEND_CACHE["cpu_threads"] = _ai_threads()
+    else:
+        _BACKEND_CACHE = None
     _cv2()
     target = _ai_workers()
     with _WORK_LOCK:
@@ -224,7 +269,8 @@ def ai_engine_status():
     b = _active_backend()
     return {"backend": b["label"], "device": b["device"], "mode": b["mode"],
             "fallback": b["fallback"], "workers": b["workers"],
-            "cpu_threads": b["cpu_threads"],
+            "cpu_threads": b["cpu_threads"], "probe_ms": b.get("probe_ms", 0),
+            "reasons": b.get("reasons", []), "issues": res.issues("ai"),
             "running": sum(1 for r in prog.snapshot("ai")["ai"]["running"]),
             "queued": sum(1 for r in prog.snapshot("ai")["ai"]["queued"])}
 
@@ -927,7 +973,19 @@ def _worker_loop():
         except InterruptedError:
             prog.finish("ai", rel, "failed", "用户取消")
         except Exception as e:
-            prog.finish("ai", rel, "failed", f"{type(e).__name__}: {str(e)[:160]}")
+            detail = f"{type(e).__name__}: {str(e)[:220]}"
+            if b.get("device") == "gpu":
+                res.record_issue("ai", "ai_gpu_runtime",
+                                 "AI 推理运行中 GPU 调用异常，已切换 CPU 重试",
+                                 f"后端 {b['label']} 分析 {rel} 时报错",
+                                 detail=detail,
+                                 hint="已自动刷新后端探测；若持续失败请检查 /dev/dri 或改用 CPU 后端",
+                                 level="warning")
+                try:
+                    _active_backend(refresh=True)
+                except Exception:
+                    pass
+            prog.finish("ai", rel, "failed", detail[:180])
         finally:
             prog.clear_cancel(rel)
             _work_q.task_done()

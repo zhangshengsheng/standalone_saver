@@ -94,6 +94,16 @@ TZ=Asia/Shanghai
 
 任务进度页支持对两条管线分别**暂停 / 继续 / 取消排队 / 取消单条**，并展示 `/dev/dri` 节点、OpenCL 设备、实测推理耗时与 CPU 负载；服务重启后未完成的 AI 与转码任务会自动恢复（断点续跑）。
 
+### GPU 异常提醒与诊断
+
+只要 GPU 设备、驱动、硬件编码器实测或 AI 推理调用中任一步失败，系统会：
+
+1. 在「任务进度」「系统设置」「AI 识别」页顶部显示**红色异常提醒**，列出问题标题、具体原因、ffmpeg / OpenCV 报错详情与修复建议，并可展开全部检测明细、点击「重新检测 GPU」。
+2. 向「消息通知」推送告警（铃铛会有未读角标），同时在容器日志中输出 `[GPU-ERROR] ...` / `[GPU-WARNING] ...`，可直接用 `docker logs` 查看。
+3. 异常记录持久化在 `DATA_DIR/gpu_issues.json`，重启后仍可追溯；告警按问题类型去重冷却，不会刷屏；恢复后可手动清除。
+
+对应接口：`GET /api/gpu/diagnostics?refresh=1`、`POST /api/gpu/alerts/clear`。
+
 镜像地址：`ghcr.io/zhangshengsheng/standalone_saver:latest`
 
 ## 目录结构

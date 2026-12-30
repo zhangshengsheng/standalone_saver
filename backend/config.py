@@ -17,6 +17,7 @@ RUNTIME_FILES = {
     "shares": os.path.join(DATA_DIR, "shares.json"),
     "op_log": os.path.join(DATA_DIR, "op_log.json"),
     "progress": os.path.join(DATA_DIR, "progress.json"),
+    "gpu_issues": os.path.join(DATA_DIR, "gpu_issues.json"),
 }
 
 DEFAULT_CONF = {

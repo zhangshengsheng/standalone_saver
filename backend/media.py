@@ -1,4 +1,5 @@
 """录像媒体服务：视频元数据、缩略图、回收站、存储统计、通知、分享与日志。"""
+import glob
 import hashlib
 import json
 import os
@@ -121,6 +122,7 @@ def needs_transcode(rel_or_path):
 
 _HW_ENCODER = None          # 缓存探测到的编码器名
 _HW_BLACKLIST = set()       # 实测不可用的硬件编码器，避免反复踩坑
+_LAST_PROBE = 0.0           # 上次硬件探测时间（失败时冷却，避免反复刷屏）
 _TRANSCODE_SEM = None       # 转码并发槽位（配置可变）
 _SEM_VALUE = 0
 
@@ -167,7 +169,7 @@ def encoder_device(name=None):
 
 
 def engine_status():
-    """当前转码引擎与 CPU/GPU 分工状态（供前端展示）。"""
+    """当前转码引擎与 CPU/GPU 分工状态（含 GPU 异常详情）。"""
     enc = pick_encoder()
     mode = _transcode_mode()
     return {
@@ -178,6 +180,7 @@ def engine_status():
         "workers": max(1, min(8, int(CONF.get("transcode_workers") or 2))),
         "cpu_threads": _encoder_threads(),
         "devices": res.gpu_devices(),
+        "issues": res.issues("transcode"),
     }
 
 
@@ -201,38 +204,100 @@ def pick_encoder(refresh=False):
     """按 transcode_mode 选择编码器：auto 优先 GPU，gpu 仅硬件，cpu 仅 libx264。
 
     不仅看 ffmpeg -encoders 是否编译支持，还会用极短测试片实测驱动是否真的可用。
+    任何 GPU 调用失败都会记录具体原因、输出日志并推送告警。
     """
-    global _HW_ENCODER
+    global _HW_ENCODER, _LAST_PROBE
     mode = _transcode_mode()
     if mode == "cpu":
         return "libx264"
-    if mode == "gpu" and _HW_ENCODER and encoder_device(_HW_ENCODER) == "cpu":
-        _HW_ENCODER = None
     if _HW_ENCODER is not None and not refresh:
-        return _HW_ENCODER
+        if not (mode == "gpu" and encoder_device(_HW_ENCODER) == "cpu"):
+            return _HW_ENCODER
+        if time.time() - _LAST_PROBE < 60:
+            return _HW_ENCODER
+        _HW_ENCODER = None
+    _LAST_PROBE = time.time()
+
+    res.diagnose_devices()
+    failures = []
     ff = shutil.which("ffmpeg")
-    if ff:
+    if not ff:
+        reason = "未找到 ffmpeg，无法进行任何硬件或软件转码"
+        res.check("transcode", "ffmpeg", "error", reason, "请在镜像中安装 ffmpeg")
+        res.record_issue("transcode", "ffmpeg_missing", "转码引擎异常", reason,
+                         hint="请确认镜像构建成功且 PATH 中包含 ffmpeg", level="error")
+        _HW_ENCODER = "libx264"
+        return "libx264"
+    res.check("transcode", "ffmpeg", "ok", ff)
+
+    try:
+        encs = subprocess.run([ff, "-hide_banner", "-encoders"],
+                              capture_output=True, text=True, timeout=15).stdout or ""
+    except Exception as e:
+        encs = ""
+        res.check("transcode", "ffmpeg -encoders", "error", str(e)[:200])
+
+    for name, args in _hw_encoder_candidates():
+        need = ("NVIDIA /dev/nvidia*（需 nvidia-container-toolkit）" if name == "h264_nvenc"
+                else "Intel /dev/dri/renderD*（docker-compose 取消 /dev/dri 映射注释）"
+                if name == "h264_qsv" else "macOS VideoToolbox")
+        has_dev = (bool(glob.glob("/dev/nvidia*")) if name == "h264_nvenc"
+                   else bool(glob.glob("/dev/dri/renderD*")) if name == "h264_qsv"
+                   else True)
+        if not has_dev:
+            reason = f"{name} 缺少设备节点"
+            failures.append((name, reason, need))
+            res.check("transcode", name, "warn", reason, need)
+            continue
+        if name not in encs:
+            reason = f"{name} 未被当前 ffmpeg 编译支持"
+            failures.append((name, reason, "需使用包含硬件编码器的 ffmpeg 构建"))
+            res.check("transcode", name, "warn", reason)
+            continue
+        if name in _HW_BLACKLIST and not refresh:
+            failures.append((name, "运行期实测失败，已临时拉黑", "查看上方转码失败详情"))
+            continue
         try:
-            encs = subprocess.run([ff, "-hide_banner", "-encoders"],
-                                  capture_output=True, text=True, timeout=15).stdout or ""
-            for name, args in _hw_encoder_candidates():
-                if name in _HW_BLACKLIST or name not in encs:
-                    continue
-                try:
-                    r = subprocess.run(
-                        [ff, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
-                         "-i", "testsrc2=size=320x240:rate=10:duration=0.3",
-                         *args, "-pix_fmt", "yuv420p", "-f", "null", "-"],
-                        capture_output=True, timeout=20)
-                    if r.returncode == 0:
-                        _HW_ENCODER = name
-                        return name
-                    _HW_BLACKLIST.add(name)
-                except Exception:
-                    _HW_BLACKLIST.add(name)
-        except Exception:
-            pass
+            r = subprocess.run(
+                [ff, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                 "-i", "testsrc2=size=320x240:rate=10:duration=0.3",
+                 *args, "-pix_fmt", "yuv420p", "-f", "null", "-"],
+                capture_output=True, text=True, errors="replace", timeout=20)
+            if r.returncode == 0:
+                res.check("transcode", name, "ok", "短片实测编码成功")
+                res.resolve_issue(f"transcode_hw_{name}")
+                res.resolve_issue("transcode_gpu_unavailable")
+                _HW_ENCODER = name
+                return name
+            detail = _ffmpeg_error_detail(r.stderr)
+            reason = f"{name} 实测编码失败（退出码 {r.returncode}）"
+            failures.append((name, reason, detail))
+            res.check("transcode", name, "error", reason + "：" + detail, need)
+            _HW_BLACKLIST.add(name)
+        except Exception as e:
+            reason = f"{name} 探测异常：{type(e).__name__}: {str(e)[:160]}"
+            failures.append((name, reason, need))
+            res.check("transcode", name, "error", reason, need)
+            _HW_BLACKLIST.add(name)
+
     _HW_ENCODER = "libx264"
+    if mode == "gpu":
+        reasons = "；".join(f"{n}: {r} {d}".strip() for n, r, d in failures) or "无可用硬件编码器"
+        hint = "；".join(dict.fromkeys(d for _, _, d in failures if d)) or \
+               "请确认设备节点已映射且驱动正常；可临时切回「自动」或「软件编码」"
+        res.record_issue("transcode", "transcode_gpu_unavailable",
+                         "GPU 转码调用失败，未启用硬件编码",
+                         "已指定 GPU 编码模式，但硬件编码器均不可用",
+                         detail=reasons[:400], hint=hint[:300], level="error")
+    elif failures and (res.gpu_devices().get("has_render_node") or res.gpu_devices().get("nvidia")):
+        reasons = "；".join(f"{n}: {r} {d}".strip() for n, r, d in failures)
+        res.record_issue("transcode", "transcode_gpu_unavailable",
+                         "GPU 转码不可用，已回退 CPU（libx264）",
+                         "检测到 GPU 设备但硬件编码器实测失败",
+                         detail=reasons[:400],
+                         hint="请检查设备映射/驱动；转码仍可正常进行，只是速度较慢")
+    else:
+        res.resolve_issue("transcode_gpu_unavailable")
     return "libx264"
 
 
@@ -417,6 +482,14 @@ def _run_transcode(src, dst, timeout=600, rel=None):
                     pass
         if r.returncode != 0 and used in ("h264_nvenc", "h264_qsv", "h264_videotoolbox"):
             _HW_BLACKLIST.add(used)
+            res.check("transcode", used + " 实际转码", "error",
+                      f"退出码 {r.returncode}：{r.detail}")
+            res.record_issue("transcode", "transcode_hw_" + used,
+                             f"GPU 编码器 {used} 调用失败",
+                             "硬件转码实际运行报错",
+                             detail=r.detail,
+                             hint="已自动改用软件编码 / 其它方案完成转码；可检查驱动、显存与设备映射",
+                             level="warning")
             pick_encoder(refresh=True)
     if best:
         _safe_remove(dst)

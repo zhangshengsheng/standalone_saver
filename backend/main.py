@@ -16,7 +16,7 @@ from starlette.background import BackgroundTask
 from . import ai as aimod, auth, cloud as cloudsvc, media, progress as prog, resources as res
 from .config import APP_DIR, CONF, conf_update, ensure_dirs
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 WEB_DIR = os.path.join(APP_DIR, "web")
 
 app = FastAPI(title="智能锁视频监控中心", version=APP_VERSION, docs_url="/api/docs")
@@ -38,6 +38,17 @@ def _startup():
         aimod.resume_queued()   # 重启后恢复未完成 AI 队列，避免永久排队
         for rel in prog.pending_rels("transcode"):
             media.auto_transcode_async(rel)  # 恢复未完成的转码任务
+    except Exception:
+        pass
+    try:
+        # 启动时巡检 GPU 并输出异常原因（同时写入通知与容器日志）
+        media.engine_status()
+        aimod.ai_engine_status()
+        rep = res.report()
+        if rep["issues"]:
+            media.notify("warning", "GPU 启动自检发现异常",
+                         "；".join(f"{x['title']}：{x['reason']} {x.get('detail', '')}".strip()
+                                  for x in rep["issues"])[:600], kind="gpu")
     except Exception:
         pass
     cloudsvc.start_background()
@@ -430,7 +441,7 @@ def share_media(token: str):
 def ai_status():
     return {**aimod.models_status(), "stats": aimod.stats(),
             "queue": aimod.pending_count(),
-            "engine": aimod.ai_engine_status(),
+            "engine": aimod.ai_engine_status(), "gpu": res.report(),
             "progress": prog.snapshot("ai")["ai"],
             "config": {"ai_match_threshold": float(CONF.get("ai_match_threshold", 0.363)),
                        "ai_recycle_empty": bool(CONF.get("ai_recycle_empty", False)),
@@ -800,6 +811,7 @@ def progress_all():
     return {"transcode": prog.snapshot("transcode")["transcode"],
             "ai": prog.snapshot("ai")["ai"],
             "engine": {"transcode": media.engine_status(), "ai": aimod.ai_engine_status()},
+            "gpu": res.report(),
             "devices": res.gpu_devices(),
             "paused": {"transcode": prog.is_paused("transcode"), "ai": prog.is_paused("ai")},
             "config": {k: CONF.get(k) for k in (
@@ -837,6 +849,23 @@ def progress_clear(payload: dict = Body(default={})):
     return {"ok": True}
 
 
+@app.get("/api/gpu/diagnostics", dependencies=[Depends(authed)])
+def gpu_diagnostics(refresh: int = 0):
+    """GPU 设备、驱动、编码器与 AI 推理后端的完整诊断与异常原因。"""
+    if refresh:
+        media.pick_encoder(refresh=True)
+        aimod._active_backend(refresh=True)
+        res.diagnose_devices()
+    return {**res.report(),
+            "engine": {"transcode": media.engine_status(), "ai": aimod.ai_engine_status()}}
+
+
+@app.post("/api/gpu/alerts/clear", dependencies=[Depends(authed)])
+def gpu_alerts_clear(payload: dict = Body(default={})):
+    res.clear_issues(payload.get("source"))
+    return {"ok": True}
+
+
 @app.get("/api/logs", dependencies=[Depends(authed)])
 def logs():
     return {"log": cloudsvc.logs(200), "tasks": cloudsvc.tasks_snapshot(),
@@ -849,7 +878,7 @@ def settings_get():
     return {"config": safe, "mi": cloudsvc.mi_status(), "login_state": cloudsvc.login_state(),
             "version": APP_VERSION, "encoder": media.pick_encoder(),
             "engine": {"transcode": media.engine_status(), "ai": aimod.ai_engine_status()},
-            "transcode": media.transcode_stats()}
+            "gpu": res.report(), "transcode": media.transcode_stats()}
 
 
 @app.post("/api/settings", dependencies=[Depends(authed)])
@@ -869,10 +898,14 @@ def settings_set(payload: dict = Body(...)):
     conf_update(**update)
     if any(k in update for k in ("transcode_mode", "transcode_workers", "transcode_cpu_threads")):
         media.sync_workers()
+        media.pick_encoder(refresh=("transcode_mode" in update))
     if any(k in update for k in ("ai_backend", "ai_workers", "ai_cpu_threads")):
         aimod.sync_workers()
+        if "ai_backend" in update:
+            aimod._active_backend(refresh=True)
     media.op_log("修改系统设置", str({k: update[k] for k in update if k != "notify_webhook"}))
-    return {"ok": True, "config": {k: v for k, v in CONF.items() if k not in ("web_password", "mi_client_id")}}
+    return {"ok": True, "config": {k: v for k, v in CONF.items() if k not in ("web_password", "mi_client_id")},
+            "gpu": res.report()}
 
 
 # ---------------- 前端静态文件 ----------------
