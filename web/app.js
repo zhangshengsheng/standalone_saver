@@ -2557,7 +2557,11 @@ const AiView = {
                      title="点击定位到视频对应时间点"
                      onerror="this.style.opacity=.2"
                      @click="openPlayer(s.video_rel, s.ts)" />
-                <div style="font-size:11px;color:#8b98ad;margin-top:3px">{{ fmtTs(s.ts) }} · 质量 {{ s.quality }}</div>
+                <div style="font-size:11px;color:#8b98ad;margin-top:3px">
+                  {{ fmtTs(s.ts) }} · 质量 {{ s.quality }}
+                  <el-tag size="small" :type="s.verified ? 'success' : 'warning'"
+                          style="margin-left:4px;transform:scale(.85)">{{ s.verified ? '已确认' : '自动' }}</el-tag>
+                </div>
                 <el-button size="small" type="danger" plain style="margin-top:3px" @click="delSample(s)">删除样本</el-button>
               </div>
             </div>

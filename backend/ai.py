@@ -786,8 +786,9 @@ def analyze_video(rel, progress_cb=None):
     # 挂到本人头上——挂错的样本会污染均值向量，让后续匹配滚雪球式恶化
     auto_thr = max(thr + 0.12, 0.48)
 
-    # 重分析时以本次结果为准：先清掉该视频的旧关联、旧样本与未处理确认条目，
-    # 之前误并进来的脏样本（不相干视频的样本）一并清除，孤儿待确认人员回收
+    # 重分析时以本次结果为准：清掉该视频的旧关联、自动样本与未处理确认条目。
+    # 人工确认入库的样本（verified=1）是持久资产，一律保留——只清自动产物，
+    # 重分析后按剩余样本补回关联
     conn.execute("DELETE FROM video_person WHERE video_rel=?", (rel,))
     for r in conn.execute(
             "SELECT snapshot FROM face_reviews WHERE video_rel=? AND status='pending'",
@@ -795,9 +796,10 @@ def analyze_video(rel, progress_cb=None):
         _rm_review_snapshot(r["snapshot"])
     conn.execute("DELETE FROM face_reviews WHERE video_rel=? AND status='pending'", (rel,))
     for s in conn.execute(
-            "SELECT snapshot FROM face_samples WHERE video_rel=?", (rel,)).fetchall():
+            """SELECT snapshot FROM face_samples WHERE video_rel=? AND verified=0""",
+            (rel,)).fetchall():
         _rm_review_snapshot(s["snapshot"])
-    conn.execute("DELETE FROM face_samples WHERE video_rel=?", (rel,))
+    conn.execute("DELETE FROM face_samples WHERE video_rel=? AND verified=0", (rel,))
     conn.execute(
         """DELETE FROM persons WHERE status='pending' AND merged_into IS NULL
            AND id NOT IN (SELECT DISTINCT person_id FROM face_samples)""")
@@ -876,6 +878,18 @@ def analyze_video(rel, progress_cb=None):
                first_seen,last_seen) VALUES(?,?,?,?,?,?)""",
             (rel, pid, round(cf, 4),
              "known" if _person_status(conn, pid) == "known" else "pending", fs, ls))
+    # 重分析只清了自动产物，人工确认的样本（verified=1）仍在该视频：
+    # 按样本补回关联，保证「确认过的录像」不因重分析而丢失
+    for r in conn.execute(
+            """SELECT person_id FROM face_samples
+               WHERE video_rel=? AND verified=1 GROUP BY person_id""", (rel,)).fetchall():
+        pid2 = r["person_id"]
+        if not conn.execute(
+                "SELECT 1 FROM video_person WHERE video_rel=? AND person_id=?",
+                (rel, pid2)).fetchone():
+            conn.execute(
+                """INSERT INTO video_person(video_rel,person_id,confidence,match_type,
+                   first_seen,last_seen) VALUES(?,?,1.0,'sample',0,0)""", (rel, pid2))
 
     pcount = len(matched)
     if pcount:
@@ -1166,6 +1180,18 @@ def merge_person(src_id, dst_id):
     now = int(time.time())
     conn.execute("UPDATE face_samples SET person_id=? WHERE person_id=?", (dst_id, src_id))
     conn.execute("UPDATE video_person SET person_id=? WHERE person_id=?", (dst_id, src_id))
+    # 合并双方在同一录像可能都有关联记录：按 (video_rel, person_id) 去重，
+    # 每组保留置信最高的一条，避免「关联录像」列表翻倍
+    conn.execute(
+        """DELETE FROM video_person WHERE id IN (
+             SELECT a.id FROM video_person a JOIN video_person b
+               ON a.video_rel=b.video_rel AND a.person_id=b.person_id
+              WHERE a.id > b.id AND a.confidence <= b.confidence)""")
+    conn.execute(
+        """DELETE FROM video_person WHERE id IN (
+             SELECT b.id FROM video_person a JOIN video_person b
+               ON a.video_rel=b.video_rel AND a.person_id=b.person_id
+              WHERE a.id > b.id AND a.confidence > b.confidence)""")
     s = conn.execute("SELECT name, note FROM persons WHERE id=?", (src_id,)).fetchone()
     d = conn.execute("SELECT name, note FROM persons WHERE id=?", (dst_id,)).fetchone()
     if s and d:
@@ -1260,7 +1286,8 @@ def video_persons_detail(rel):
 
 def delete_sample(sample_id):
     conn = db()
-    r = conn.execute("SELECT snapshot, person_id FROM face_samples WHERE id=?", (sample_id,)).fetchone()
+    r = conn.execute("SELECT snapshot, person_id, video_rel FROM face_samples WHERE id=?",
+                     (sample_id,)).fetchone()
     conn.execute("DELETE FROM face_samples WHERE id=?", (sample_id,))
     pid = r["person_id"] if r else None
     if pid:
@@ -1272,6 +1299,14 @@ def delete_sample(sample_id):
             st = conn.execute("SELECT status FROM persons WHERE id=?", (pid,)).fetchone()
             if st and st["status"] == "pending":
                 conn.execute("DELETE FROM persons WHERE id=?", (pid,))
+        elif r["video_rel"]:
+            # 删的是误挂样本：该录像下此人若已无任何样本支撑，关联一并清理
+            # （逐帧匹配的证据会在下次重分析时按当前人脸库重建）
+            conn.execute(
+                """DELETE FROM video_person WHERE person_id=? AND video_rel=?
+                   AND video_rel NOT IN
+                   (SELECT DISTINCT video_rel FROM face_samples WHERE person_id=?)""",
+                (pid, r["video_rel"], pid))
     conn.commit()
     conn.close()
     if r and r["snapshot"] and os.path.isfile(r["snapshot"]):
