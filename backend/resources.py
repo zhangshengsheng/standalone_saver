@@ -91,13 +91,11 @@ def _have_opencl():
 
 
 def gpu_devices():
-    """检查 Intel /dev/dri、NVIDIA 设备与 OpenCL 名称（GPU 初始化诊断）。"""
+    """检查 Intel /dev/dri 与 OpenCL 设备（仅面向 Intel 核显）。"""
     dri = sorted(glob.glob("/dev/dri/renderD*"))
     return {
         "dri_nodes": [os.path.basename(x) for x in dri],
         "has_render_node": bool(dri),
-        "nvidia": bool(glob.glob("/dev/nvidia*")),
-        "nvidia_driver": os.path.isfile("/proc/driver/nvidia/version"),
         "opencl_device": _opencl_name(),
         "opencl_available": _have_opencl(),
         "cpu_capacity": round(cpu_capacity(), 1),
@@ -226,7 +224,7 @@ def report():
 
 
 def diagnose_devices():
-    """设备层巡检：/dev/dri、NVIDIA、OpenCL，缺设备时给出明确原因与处理建议。"""
+    """设备层巡检：Intel /dev/dri 与 OpenCL，缺设备时给出明确原因与处理建议。"""
     d = gpu_devices()
     if d["has_render_node"]:
         check("device", "Intel /dev/dri", "ok", ", ".join(d["dri_nodes"]),
@@ -234,13 +232,6 @@ def diagnose_devices():
     else:
         check("device", "Intel /dev/dri", "warn", "未找到 /dev/dri/renderD*",
               "如需 Intel 核显加速，请在 docker-compose.yml 取消 - /dev/dri:/dev/dri 注释并重启容器")
-    if d["nvidia"]:
-        check("device", "NVIDIA 设备", "ok",
-              "驱动已加载" if d["nvidia_driver"] else "设备节点存在，但未找到 /proc/driver/nvidia/version",
-              "容器内使用 NVENC 需 nvidia-container-toolkit 并配置 devices: nvidia")
-    else:
-        check("device", "NVIDIA 设备", "warn", "未找到 /dev/nvidia*",
-              "如需 NVENC，请安装 nvidia-container-toolkit 并启用容器 GPU")
     if d["opencl_available"]:
         check("device", "OpenCV OpenCL", "ok", d["opencl_device"] or "已启用")
     else:

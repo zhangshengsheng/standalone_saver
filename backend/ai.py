@@ -113,28 +113,16 @@ def _cv2():
 
 
 def _available_backends():
-    """按优先级列出可尝试的推理后端（CUDA → OpenCL → CPU）及跳过原因。
+    """按优先级列出可尝试的推理后端（Intel OpenCL → CPU）及跳过原因。
 
-    只有真实存在 GPU 设备与驱动时才加入 GPU 候选，避免新版 OpenCV
-    忽略 backend 参数后仍误报 GPU 执行。
+    只有真实存在 /dev/dri 与 OpenCL 设备时才加入 GPU 候选，避免新版 OpenCV
+    忽略 backend 参数后仍误报 GPU 执行；不检测 NVIDIA/CUDA。
     """
     cv2 = _cv2()
     dnn = getattr(cv2, "dnn", None)
     devs = res.gpu_devices()
     out = []
     reasons = []
-    cuda_ready = False
-    if devs.get("nvidia"):
-        try:
-            cuda = getattr(cv2, "cuda", None)
-            cuda_ready = bool(cuda and cuda.getCudaEnabledDeviceCount() > 0)
-            if not cuda_ready:
-                reasons.append(("cuda", "OpenCV 未编译 CUDA 支持或 CUDA 设备不可用",
-                                "需 CUDA 版 opencv 与 nvidia-container-toolkit"))
-        except Exception as e:
-            reasons.append(("cuda", f"CUDA 初始化异常：{type(e).__name__}: {str(e)[:160]}", ""))
-    if cuda_ready and dnn is not None and hasattr(dnn, "DNN_BACKEND_CUDA") and hasattr(dnn, "DNN_TARGET_CUDA"):
-        out.append((dnn.DNN_BACKEND_CUDA, dnn.DNN_TARGET_CUDA, "cuda", "gpu"))
     if (devs.get("has_render_node") or devs.get("opencl_device")) and dnn is not None and hasattr(dnn, "DNN_TARGET_OPENCL"):
         try:
             if cv2.ocl.haveOpenCL():
@@ -208,7 +196,7 @@ def _active_backend(refresh=False):
             if device == "gpu":
                 failures.append((label, f"{label} 模型实测失败：{err}",
                                  "模型算子可能不被该 GPU 后端支持，已安全回退 CPU"))
-    elif mode in ("gpu", "auto") and (res.gpu_devices().get("has_render_node") or res.gpu_devices().get("nvidia")):
+    elif mode in ("gpu", "auto") and res.gpu_devices().get("has_render_node"):
         failures.append(("models", "AI 模型未就绪，尚无法执行 GPU 推理实测", "请确认镜像内置模型完整"))
 
     if chosen is None:

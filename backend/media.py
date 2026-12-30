@@ -165,7 +165,7 @@ def _sem():
 def encoder_device(name=None):
     """返回编码器运行所在设备：gpu / cpu。"""
     name = name or pick_encoder()
-    return "gpu" if name in ("h264_nvenc", "h264_qsv", "h264_videotoolbox") else "cpu"
+    return "gpu" if name == "h264_qsv" else "cpu"
 
 
 def engine_status():
@@ -185,11 +185,9 @@ def engine_status():
 
 
 def _hw_encoder_candidates():
-    """按优先级列出可用的 H.264 硬件编码器及其参数。"""
+    """仅使用 Intel 核显 QSV 硬件编码器（不支持 NVIDIA）。"""
     return (
-        ("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23"]),   # NVIDIA GPU
-        ("h264_qsv", ["-c:v", "h264_qsv", "-global_quality", "23"]),            # Intel 核显 / Arc
-        ("h264_videotoolbox", ["-c:v", "h264_videotoolbox", "-q:v", "60"]),     # macOS
+        ("h264_qsv", ["-c:v", "h264_qsv", "-global_quality", "23"]),
     )
 
 
@@ -238,12 +236,8 @@ def pick_encoder(refresh=False):
         res.check("transcode", "ffmpeg -encoders", "error", str(e)[:200])
 
     for name, args in _hw_encoder_candidates():
-        need = ("NVIDIA /dev/nvidia*（需 nvidia-container-toolkit）" if name == "h264_nvenc"
-                else "Intel /dev/dri/renderD*（docker-compose 取消 /dev/dri 映射注释）"
-                if name == "h264_qsv" else "macOS VideoToolbox")
-        has_dev = (bool(glob.glob("/dev/nvidia*")) if name == "h264_nvenc"
-                   else bool(glob.glob("/dev/dri/renderD*")) if name == "h264_qsv"
-                   else True)
+        need = "Intel /dev/dri/renderD*（docker-compose 取消 /dev/dri 映射注释）"
+        has_dev = bool(glob.glob("/dev/dri/renderD*"))
         if not has_dev:
             reason = f"{name} 缺少设备节点"
             failures.append((name, reason, need))
@@ -289,7 +283,7 @@ def pick_encoder(refresh=False):
                          "GPU 转码调用失败，未启用硬件编码",
                          "已指定 GPU 编码模式，但硬件编码器均不可用",
                          detail=reasons[:400], hint=hint[:300], level="error")
-    elif failures and (res.gpu_devices().get("has_render_node") or res.gpu_devices().get("nvidia")):
+    elif failures and res.gpu_devices().get("has_render_node"):
         reasons = "；".join(f"{n}: {r} {d}".strip() for n, r, d in failures)
         res.record_issue("transcode", "transcode_gpu_unavailable",
                          "GPU 转码不可用，已回退 CPU（libx264）",
@@ -480,7 +474,7 @@ def _run_transcode(src, dst, timeout=600, rel=None):
                     best = (size, r)
                 except OSError:
                     pass
-        if r.returncode != 0 and used in ("h264_nvenc", "h264_qsv", "h264_videotoolbox"):
+        if r.returncode != 0 and used == "h264_qsv":
             _HW_BLACKLIST.add(used)
             res.check("transcode", used + " 实际转码", "error",
                       f"退出码 {r.returncode}：{r.detail}")

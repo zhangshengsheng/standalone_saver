@@ -52,7 +52,7 @@ DEFAULT_CONF = {
     "ai_match_threshold": 0.363,
     "ai_recycle_empty": False,
     "ai_auto_analyze": False,
-    "ai_backend": "auto",            # auto=自动探测；cpu=强制 CPU；gpu=优先 OpenCL/CUDA
+    "ai_backend": "auto",            # auto=自动探测；cpu=强制 CPU；gpu=优先 Intel OpenCL
     "ai_workers": 2,                 # 并行 AI 分析线程数
     "ai_cpu_threads": 2,             # OpenCV 推理线程数
     "cpu_load_limit": 80,            # 系统负载超过此百分比(%)时暂停派发新任务；0=不限载

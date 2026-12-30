@@ -1509,7 +1509,7 @@ const SettingsView = {
               </el-radio-group>
               <div style="color:#9aa8c0;font-size:12px;margin-top:4px">
                 当前生效：<b>{{ info && info.engine && info.engine.transcode ? info.engine.transcode.encoder : (info && info.encoder || '—') }}</b>
-                （{{ info && info.engine && info.engine.transcode ? info.engine.transcode.device.toUpperCase() : 'CPU' }} · 支持 NVIDIA NVENC / Intel QSV）
+                （{{ info && info.engine && info.engine.transcode ? info.engine.transcode.device.toUpperCase() : 'CPU' }} · 仅 Intel 核显 QSV）
               </div>
             </el-form-item>
             <el-form-item label="转码并行数">
@@ -1540,7 +1540,7 @@ const SettingsView = {
               <el-radio-group v-model="cfg.ai_backend">
                 <el-radio-button value="auto">自动探测</el-radio-button>
                 <el-radio-button value="cpu">CPU 推理</el-radio-button>
-                <el-radio-button value="gpu">GPU 优先（OpenCL / CUDA）</el-radio-button>
+                <el-radio-button value="gpu">Intel 核显优先（OpenCL）</el-radio-button>
               </el-radio-group>
               <div style="color:#9aa8c0;font-size:12px;margin-top:4px">
                 当前生效：<b>{{ info && info.engine && info.engine.ai ? info.engine.ai.backend : '—' }}</b>

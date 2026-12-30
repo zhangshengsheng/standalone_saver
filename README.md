@@ -72,7 +72,7 @@ TZ=Asia/Shanghai
 
 镜像已内置 ffmpeg 与 YuNet / SFace 两个 ONNX 识别模型（约 39 MB），构建与运行均无需再从 GitHub 下载模型。
 
-转码会自动探测 GPU 硬件编码器（NVIDIA `h264_nvenc` / Intel `h264_qsv` / macOS `h264_videotoolbox`），实测不可用时自动回退 `libx264`；在 Docker 中使用 NVIDIA GPU 需安装 `nvidia-container-toolkit` 并按 `docker-compose.yml` 中的注释开放 GPU 设备，系统设置页可查看当前生效的编码器。Intel 核显（如 N5015 / N100）启用 QSV 需取消 `docker-compose.yml` 中 `/dev/dri:/dev/dri` 的注释。
+仅支持 **Intel 核显硬件加速**（不考虑 NVIDIA）：转码优先使用 `h264_qsv`，AI 推理优先使用 Intel OpenCL；实测不可用时自动回退 CPU（转码 `libx264`、AI CPU 推理）。Intel 核显（如 N5105 / N5015 / N100）启用 QSV / OpenCL 需取消 `docker-compose.yml` 中 `/dev/dri:/dev/dri` 的注释并重启容器，系统设置页可查看当前生效的编码器与推理后端。
 
 ### 进度管理与 CPU / GPU 分工
 
@@ -85,7 +85,7 @@ TZ=Asia/Shanghai
 | `transcode_mode` | `auto` 优先 GPU / `gpu` 仅硬件编码 / `cpu` 仅 libx264 | `auto` |
 | `transcode_workers` | 并行转码任务数 | `2` |
 | `transcode_cpu_threads` | 单个 ffmpeg 任务的 CPU 线程数 | `2` |
-| `ai_backend` | `auto` 自动探测 / `cpu` 强制 CPU / `gpu` 优先 OpenCL、CUDA | `auto` |
+| `ai_backend` | `auto` 自动探测 / `cpu` 强制 CPU / `gpu` 优先 Intel OpenCL | `auto` |
 | `ai_workers` | 并行 AI 分析线程数 | `2` |
 | `ai_cpu_threads` | OpenCV 推理线程数 | `2` |
 | `cpu_load_limit` | CPU 负载上限（%），超过时暂停派发新任务，`0` 不限载 | `80` |
