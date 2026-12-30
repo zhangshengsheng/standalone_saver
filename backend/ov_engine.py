@@ -55,6 +55,18 @@ def _compile_configs():
     return cfgs
 
 
+def _err_tail(e, limit=900):
+    """提取编译报错的关键尾部。OpenVINO 的 ProgramBuilder 报错后面跟着的
+    OpenCL build log（含具体失败 kernel/行号）才是定位关键，而消息头部
+    是固定的异常包装，价值不大。"""
+    s = str(e)
+    lines = [ln.strip() for ln in s.splitlines()
+             if "error" in ln.lower() or "[gpu]" in ln.lower()]
+    if lines:
+        return " | ".join(dict.fromkeys(lines))[-limit:]
+    return s[-limit:]
+
+
 def _compile_pair(core, yunet_src, sface_src, device):
     """按候选配置依次编译两个模型，返回 (yunet, sface, 配置名, 尝试记录)。"""
     tries = []
@@ -69,9 +81,9 @@ def _compile_pair(core, yunet_src, sface_src, device):
             tries.append(f"{name}: 成功")
             return m1, m2, name, tries
         except Exception as e:
-            tries.append(f"{name}: {type(e).__name__}: {str(e)[:260]}")
-    raise OvError("GPU 编译全部失败（" + device + "）；尝试记录："
-                  + " || ".join(tries))
+            tries.append(f"{name}: {_err_tail(e)}")
+    raise OvError("GPU 编译全部失败（" + device + "）。各配置报错："
+                  + " ◆ ".join(tries))
 
 
 def ov_installed():

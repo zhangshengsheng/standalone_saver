@@ -81,6 +81,30 @@ echo "===== OPENCL ====="
 command -v clinfo >/dev/null 2>&1 && clinfo | grep -E 'Platform Name|Device Name|Device Vendor' || echo "clinfo not installed"
 echo "===== OPENVINO ====="
 python -c "import openvino as ov; c=ov.Core(); print('openvino', ov.__version__); print('devices:', ', '.join(c.get_available_devices()) or '(none)')" 2>&1
+echo "===== OPENVINO MODEL COMPILE TEST ====="
+python - <<'PYEOF' 2>&1
+import glob, traceback
+try:
+    import openvino as ov
+    core = ov.Core()
+    if "GPU" not in [d.upper() for d in core.get_available_devices()]:
+        print("SKIP: OpenVINO 未枚举到 GPU")
+    else:
+        for pat, size in (("*yunet*.onnx", 640), ("*sface*.onnx", 112)):
+            fs = glob.glob("/app/models/" + pat) or glob.glob("models/" + pat)
+            if not fs:
+                print(pat, "模型缺失"); continue
+            m = core.read_model(fs[0])
+            m.reshape({m.inputs[0].any_name: [1, 3, size, size]})
+            try:
+                core.compile_model(m, "GPU")
+                print(pat, "-> 编译成功")
+            except Exception as e:
+                print(pat, "-> 编译失败（完整报错）：")
+                print(str(e)[-1500:])
+except Exception:
+    traceback.print_exc()
+PYEOF
 echo "===== LIBRARIES ====="
 ldconfig -p 2>/dev/null | grep -E 'libvpl|libmfx|libva|libOpenCL|libigdrcl|libigc|libigdgmm'
 EOF
@@ -95,7 +119,8 @@ COPY models/ /app/models/
 COPY . /app
 
 ENV WB_DATA_DIR=/data \
-    WB_BUILTIN_MODEL_DIR=/app/models
+    WB_BUILTIN_MODEL_DIR=/app/models \
+    OPENCV_LOG_LEVEL=ERROR
 EXPOSE 8806
 
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8806"]

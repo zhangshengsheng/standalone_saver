@@ -176,7 +176,7 @@ def _probe_backend(bid, tid):
         try:
             eng = ove.get_engine(MODEL_DIR, MODELS["yunet"]["file"], MODELS["sface"]["file"])
         except Exception as e:
-            return False, 0, f"{type(e).__name__}: {str(e)[:600]}"
+            return False, 0, f"{type(e).__name__}: {str(e)[:1800]}"
         ms = round((time.perf_counter() - t0) * 1000, 1)
         info = getattr(eng, "probe_info", {})
         global _OV_INFO
@@ -188,13 +188,13 @@ def _probe_backend(bid, tid):
         return True, ms, ""
     cv2 = _cv2()
     try:
+        # CPU 探测不传 backend/target（默认即 CPU），避免 OpenCV 5.x 新引擎刷
+        # "Targets are not supported by the new graph engine" 警告
         yunet = cv2.FaceDetectorYN.create(
             os.path.join(MODEL_DIR, MODELS["yunet"]["file"]), "", (320, 320),
-            score_threshold=0.6, nms_threshold=0.3, top_k=5000,
-            backend_id=bid, target_id=tid)
+            score_threshold=0.6, nms_threshold=0.3, top_k=5000)
         sface = cv2.FaceRecognizerSF.create(
-            os.path.join(MODEL_DIR, MODELS["sface"]["file"]), "",
-            backend_id=bid, target_id=tid)
+            os.path.join(MODEL_DIR, MODELS["sface"]["file"]), "")
         yunet.setInputSize((320, 320))
         _ok, faces = yunet.detect(np.zeros((320, 320, 3), dtype=np.uint8))
         # 空白图允许无人脸（faces is None 或形状合法），但不能抛异常或返回非法结构
@@ -260,7 +260,7 @@ def _active_backend(refresh=False):
                          else "AI GPU 推理不可用，已使用 CPU",
                          "GPU 未能通过真实模型推理验证" if mode in ("gpu", "openvino")
                          else "检测到 GPU 设备但推理后端不可用",
-                         detail=detail[:400], hint=hint[:300] or "请检查 /dev/dri 映射与 OpenCL 驱动",
+                         detail=detail[:1200], hint=hint[:300] or "请检查 /dev/dri 映射与 OpenCL 驱动",
                          level="error" if mode in ("gpu", "openvino") else "warning")
     else:
         res.resolve_issue("ai_gpu_unavailable")
@@ -504,15 +504,18 @@ def _detectors():
     ym = os.path.join(MODEL_DIR, MODELS["yunet"]["file"])
     sm = os.path.join(MODEL_DIR, MODELS["sface"]["file"])
     sface_cpu = None
+    # 仅在非默认后端时显式传 backend/target（默认 0/0 会触发 OpenCV 5.x 警告）
+    ids = {} if (not b.get("backend") and not b.get("target")) else \
+        {"backend_id": b["backend"], "target_id": b["target"]}
     try:
-        sface_cpu = cv2.FaceRecognizerSF.create(sm, "", 0, 0)
+        sface_cpu = cv2.FaceRecognizerSF.create(sm, "", *ids.values()) if ids \
+            else cv2.FaceRecognizerSF.create(sm, "")
         if b.get("engine") == "ov":
             ov = ove.get_engine(MODEL_DIR, MODELS["yunet"]["file"], MODELS["sface"]["file"])
             return {"engine": "ov", "ov": ov, "sface": sface_cpu, "hog": _hog()}
         yunet = cv2.FaceDetectorYN.create(
             ym, "", (320, 320), score_threshold=0.6,
-            nms_threshold=0.3, top_k=5000,
-            backend_id=b["backend"], target_id=b["target"])
+            nms_threshold=0.3, top_k=5000, **ids)
     except (TypeError, cv2.error):
         # 旧版 OpenCV 不支持显式 backend/target 参数
         yunet = cv2.FaceDetectorYN.create(ym, "", (320, 320), score_threshold=0.6)
