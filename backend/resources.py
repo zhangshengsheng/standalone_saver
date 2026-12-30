@@ -2,6 +2,7 @@
 import glob
 import logging
 import os
+import subprocess
 import threading
 import time
 
@@ -90,12 +91,35 @@ def _have_opencl():
         return False
 
 
+def _dri_pci_ids():
+    """读取 renderD128 对应的 PCI vendor/device ID（Intel 应为 0x8086）。"""
+    out = {}
+    try:
+        node = sorted(glob.glob("/dev/dri/renderD*"))[0]
+        base = f"/sys/class/drm/{os.path.basename(node)}/device"
+        for key in ("vendor", "device"):
+            try:
+                with open(os.path.join(base, key), encoding="utf-8") as f:
+                    out[key] = f.read().strip()
+            except OSError:
+                out[key] = ""
+    except (IndexError, OSError):
+        pass
+    return out
+
+
 def gpu_devices():
-    """检查 Intel /dev/dri 与 OpenCL 设备（仅面向 Intel 核显）。"""
+    """检查 Intel /dev/dri、PCI ID、VAAPI 驱动与 OpenCL 设备（仅面向 Intel 核显）。"""
     dri = sorted(glob.glob("/dev/dri/renderD*"))
+    pci = _dri_pci_ids()
     return {
         "dri_nodes": [os.path.basename(x) for x in dri],
         "has_render_node": bool(dri),
+        "pci_vendor": pci.get("vendor", ""),
+        "pci_device": pci.get("device", ""),
+        "is_intel_gpu": pci.get("vendor", "").lower() == "0x8086",
+        "vaapi_driver": sorted(glob.glob("/usr/lib/*/dri/iHD_drv_video.so"))[0]
+                        if glob.glob("/usr/lib/*/dri/iHD_drv_video.so") else "",
         "opencl_device": _opencl_name(),
         "opencl_available": _have_opencl(),
         "cpu_capacity": round(cpu_capacity(), 1),
@@ -224,11 +248,31 @@ def report():
 
 
 def diagnose_devices():
-    """设备层巡检：Intel /dev/dri 与 OpenCL，缺设备时给出明确原因与处理建议。"""
+    """设备层巡检：/dev/dri、PCI ID、VAAPI 驱动与 OpenCL，缺项给出明确原因与建议。"""
     d = gpu_devices()
     if d["has_render_node"]:
         check("device", "Intel /dev/dri", "ok", ", ".join(d["dri_nodes"]),
-              "Linux 容器需映射 /dev/dri:/dev/dri 才能使用 QSV / OpenCL")
+              "Linux 容器需映射 /dev/dri:/dev/dri 才能使用 VAAPI / QSV / OpenCL")
+        if d["is_intel_gpu"]:
+            check("device", "GPU PCI ID", "ok",
+                  f"{d['pci_vendor']}:{d['pci_device']}（Intel）")
+        elif d["pci_vendor"]:
+            check("device", "GPU PCI ID", "warn",
+                  f"{d['pci_vendor']}:{d['pci_device']}（非 Intel，硬件加速可能不可用）")
+        else:
+            check("device", "GPU PCI ID", "warn", "无法读取 PCI ID",
+                  "容器内 sysfs 不可读；不影响已实测通过的编码器")
+        if d["vaapi_driver"]:
+            check("device", "Intel VAAPI 驱动（iHD）", "ok", d["vaapi_driver"],
+                  "最终以 ffmpeg 实测编码为准，驱动文件存在不代表编码可用")
+        else:
+            check("device", "Intel VAAPI 驱动（iHD）", "warn", "未找到 iHD_drv_video.so",
+                  "镜像需内置 intel-media-va-driver（当前镜像已固化，若缺失请重建镜像）")
+        if _have_vainfo():
+            check("device", "vainfo", "ok", "已安装，可在容器内运行 /opt/gpu/check-gpu.sh 查看详情")
+        else:
+            check("device", "vainfo", "warn", "vainfo 未安装",
+                  "仅影响诊断能力，不影响已实测通过的编码器")
     else:
         check("device", "Intel /dev/dri", "warn", "未找到 /dev/dri/renderD*",
               "如需 Intel 核显加速，请在 docker-compose.yml 取消 - /dev/dri:/dev/dri 注释并重启容器")
@@ -236,5 +280,13 @@ def diagnose_devices():
         check("device", "OpenCV OpenCL", "ok", d["opencl_device"] or "已启用")
     else:
         check("device", "OpenCV OpenCL", "warn", "OpenCV 未检测到可用 OpenCL 设备",
-              "缺少 /dev/dri 或驱动；AI 推理将使用 CPU")
+              "Intel OpenCL GPU Runtime 需单独安装验证，与 VAAPI 是两条独立链路；AI 推理将使用 CPU")
     return d
+
+
+def _have_vainfo():
+    try:
+        return subprocess.run(["vainfo", "--help"], capture_output=True,
+                              timeout=5).returncode in (0, 1)
+    except Exception:
+        return False

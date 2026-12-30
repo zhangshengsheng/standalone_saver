@@ -165,7 +165,7 @@ def _sem():
 def encoder_device(name=None):
     """返回编码器运行所在设备：gpu / cpu。"""
     name = name or pick_encoder()
-    return "gpu" if name == "h264_qsv" else "cpu"
+    return "gpu" if name in ("h264_vaapi", "h264_qsv") else "cpu"
 
 
 def engine_status():
@@ -184,9 +184,30 @@ def engine_status():
     }
 
 
+# 硬件编码器的专属 ffmpeg 参数（各自独立，互不影响）：
+#   - VAAPI 需先初始化 DRM 硬件设备，并把软件帧上传到显存（hwupload），
+#     输出已是显存帧，不能再强制 -pix_fmt yuv420p
+#   - QSV 由 oneVPL 运行时自动发现设备，无需额外参数
+_HW_PRE_ARGS = {
+    "h264_vaapi": ["-vaapi_device", "/dev/dri/renderD128"],
+}
+_HW_IN_ARGS = {
+    "h264_vaapi": ["-vf", "format=nv12,hwupload"],
+}
+_HW_NO_PIXFMT = {"h264_vaapi"}
+_HW_NEED = {
+    "h264_vaapi": "需映射 /dev/dri 且镜像内置 intel-media-va-driver（iHD 驱动）",
+    "h264_qsv": "需映射 /dev/dri 且镜像内置 libmfx-gen1.2 / libvpl2（oneVPL 运行时）",
+}
+
+
 def _hw_encoder_candidates():
-    """仅使用 Intel 核显 QSV 硬件编码器（不支持 NVIDIA）。"""
+    """Intel 核显硬件编码器，按验证优先级：VAAPI → QSV。
+
+    二者状态独立：VAAPI 失败不阻断 QSV 测试，QSV 失败也不影响 VAAPI。
+    """
     return (
+        ("h264_vaapi", ["-c:v", "h264_vaapi", "-qp", "23"]),
         ("h264_qsv", ["-c:v", "h264_qsv", "-global_quality", "23"]),
     )
 
@@ -236,7 +257,7 @@ def pick_encoder(refresh=False):
         res.check("transcode", "ffmpeg -encoders", "error", str(e)[:200])
 
     for name, args in _hw_encoder_candidates():
-        need = "Intel /dev/dri/renderD*（docker-compose 取消 /dev/dri 映射注释）"
+        need = _HW_NEED.get(name, "Intel /dev/dri/renderD*（docker-compose 取消 /dev/dri 映射注释）")
         has_dev = bool(glob.glob("/dev/dri/renderD*"))
         if not has_dev:
             reason = f"{name} 缺少设备节点"
@@ -251,12 +272,18 @@ def pick_encoder(refresh=False):
         if name in _HW_BLACKLIST and not refresh:
             failures.append((name, "运行期实测失败，已临时拉黑", "查看上方转码失败详情"))
             continue
+        # 实测短编码：只有真实编码成功才认定该后端可用（驱动存在 ≠ 编码可用）
+        if name in _HW_PRE_ARGS:
+            probe = [ff, "-hide_banner", "-loglevel", "error", *_HW_PRE_ARGS[name],
+                     "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=10:duration=0.3",
+                     *_HW_IN_ARGS[name], *args, "-frames:v", "30", "-f", "null", "-"]
+        else:
+            probe = [ff, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                     "-i", "testsrc2=size=320x240:rate=10:duration=0.3",
+                     *args, "-pix_fmt", "yuv420p", "-f", "null", "-"]
         try:
-            r = subprocess.run(
-                [ff, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
-                 "-i", "testsrc2=size=320x240:rate=10:duration=0.3",
-                 *args, "-pix_fmt", "yuv420p", "-f", "null", "-"],
-                capture_output=True, text=True, errors="replace", timeout=20)
+            r = subprocess.run(probe, capture_output=True, text=True,
+                               errors="replace", timeout=20)
             if r.returncode == 0:
                 res.check("transcode", name, "ok", "短片实测编码成功")
                 res.resolve_issue(f"transcode_hw_{name}")
@@ -296,19 +323,23 @@ def pick_encoder(refresh=False):
 
 
 def _ffmpeg_transcode_cmd(src, dst, encoder=None):
-    return [
-        shutil.which("ffmpeg"), "-y", "-nostats", "-progress", "pipe:1",
-        "-err_detect", "ignore_err",   # 容忍损坏的 NAL 单元，尽力解出可用画面
-        "-fflags", "+genpts+discardcorrupt",
-        "-i", src,
-        *_encoder_args(encoder or pick_encoder()),
-        *_thread_args(),
-        "-r", "20",                    # 固定帧率，避免浮动帧率导致解析失败
-        "-pix_fmt", "yuv420p",         # 浏览器硬解唯一可靠格式
-        "-c:a", "aac", "-b:a", "64k", "-ac", "1",
-        "-movflags", "+faststart",     # moov 前置，支持边下边播
-        dst,
-    ]
+    enc = encoder or pick_encoder()
+    ff = shutil.which("ffmpeg")
+    cmd = [ff, "-y", "-nostats", "-progress", "pipe:1",
+           "-err_detect", "ignore_err",   # 容忍损坏的 NAL 单元，尽力解出可用画面
+           "-fflags", "+genpts+discardcorrupt"]
+    cmd += _HW_PRE_ARGS.get(enc, [])       # VAAPI 等需在 -i 前初始化硬件设备
+    cmd += ["-i", src]
+    cmd += _HW_IN_ARGS.get(enc, [])        # VAAPI 需 format=nv12,hwupload 上显存
+    cmd += _encoder_args(enc)
+    if enc in _HW_NO_PIXFMT:
+        cmd += ["-r", "20"]                # 硬件帧输出，不能强制 -pix_fmt yuv420p
+    else:
+        cmd += _thread_args() + ["-r", "20", "-pix_fmt", "yuv420p"]
+    cmd += ["-c:a", "aac", "-b:a", "64k", "-ac", "1",
+            "-movflags", "+faststart",     # moov 前置，支持边下边播
+            dst]
+    return cmd
 
 
 _ERR_KEYS = ("error", "invalid", "corrupt", "failed", "moov atom", "no space",
@@ -344,23 +375,33 @@ def _transcode_variants(src, dst, timeout=600, rel=None, duration=0):
     enc = pick_encoder()
     eargs = _encoder_args(enc)
     ff = shutil.which("ffmpeg")
-    base = [ff, "-y", "-nostats", "-progress", "pipe:1",
-            "-err_detect", "ignore_err", "-fflags", "+genpts+discardcorrupt", "-i", src]
+    base_pre = [ff, "-y", "-nostats", "-progress", "pipe:1",
+                "-err_detect", "ignore_err", "-fflags", "+genpts+discardcorrupt"]
     audio = ["-c:a", "aac", "-b:a", "64k", "-ac", "1"]
 
-    def make(encoder_args, extra, to, prefix=base):
-        return (prefix + encoder_args + _thread_args() + ["-r", "20", "-pix_fmt", "yuv420p"]
-                + extra + ["-movflags", "+faststart", dst], to)
+    def make(encoder_args, extra, to, pre=(), vin=(), hw=False):
+        """组装命令：硬件参数（设备初始化/显存上传）只跟对应编码器走。"""
+        out = base_pre + list(pre) + ["-i", src] + list(vin) + encoder_args
+        out += (["-r", "20"] if hw else _thread_args() + ["-r", "20", "-pix_fmt", "yuv420p"])
+        return (out + extra + ["-movflags", "+faststart", dst], to)
 
-    yield make(eargs, audio, timeout)
+    # 首选（可能是硬件编码器）
+    yield make(_encoder_args(enc), audio, timeout,
+               _HW_PRE_ARGS.get(enc, []), _HW_IN_ARGS.get(enc, []), enc in _HW_NO_PIXFMT)
+    # auto 模式：硬件失败回退软件编码（不带任何硬件专属参数）
     if mode == "auto" and enc != "libx264":
         yield make(_encoder_args("libx264"), audio, timeout)
-    fall = eargs if (mode == "gpu" and enc != "libx264") else _encoder_args("libx264")
-    yield make(fall, ["-an"], min(timeout, 420))
-    conservative = [ff, "-y", "-nostats", "-progress", "pipe:1", "-err_detect", "ignore_err",
-                    "-fflags", "+genpts+discardcorrupt", "-max_error_rate", "1", "-i", src]
-    yield (conservative + fall + _thread_args() +
-           ["-an", "-r", "15", "-pix_fmt", "yuv420p", "-avoid_negative_ts", "make_zero",
+    # gpu 模式沿用同一硬件编码器；auto/cpu 模式回退 libx264
+    fall_enc = enc if (mode == "gpu" and enc != "libx264") else "libx264"
+    fall_args = _encoder_args(fall_enc)
+    fpre, fvin = _HW_PRE_ARGS.get(fall_enc, []), _HW_IN_ARGS.get(fall_enc, [])
+    fhwo = fall_enc in _HW_NO_PIXFMT
+    yield make(fall_args, ["-an"], min(timeout, 420), fpre, fvin, fhwo)
+    # 保守容错变体
+    tail = ["-r", "15"] if fhwo else _thread_args() + ["-r", "15", "-pix_fmt", "yuv420p"]
+    yield (base_pre + ["-max_error_rate", "1"] + list(fpre) + ["-i", src] + list(fvin)
+           + fall_args + tail +
+           ["-an", "-avoid_negative_ts", "make_zero",
             "-max_muxing_queue_size", "1024", "-movflags", "+faststart", dst],
            min(timeout, 420))
 

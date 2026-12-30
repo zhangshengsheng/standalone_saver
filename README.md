@@ -72,7 +72,7 @@ TZ=Asia/Shanghai
 
 镜像已内置 ffmpeg 与 YuNet / SFace 两个 ONNX 识别模型（约 39 MB），构建与运行均无需再从 GitHub 下载模型。
 
-仅支持 **Intel 核显硬件加速**（不考虑 NVIDIA）：转码优先使用 `h264_qsv`，AI 推理优先使用 Intel OpenCL；实测不可用时自动回退 CPU（转码 `libx264`、AI CPU 推理）。Intel 核显（如 N5105 / N5015 / N100）启用 QSV / OpenCL 需取消 `docker-compose.yml` 中 `/dev/dri:/dev/dri` 的注释并重启容器，系统设置页可查看当前生效的编码器与推理后端。
+仅支持 **Intel 核显硬件加速**（不考虑 NVIDIA）：转码按优先级实测 `h264_vaapi`（VAAPI）→ `h264_qsv`（QSV）→ `libx264`，只有短片真实编码成功才启用该后端，且 VAAPI 与 QSV 状态独立、失败原因分别记录；AI 推理优先使用 Intel OpenCL（同样需真实模型推理实测通过），不可用时回退 CPU。Intel 核显（如 N5105 / N5015 / N100）启用硬件加速需取消 `docker-compose.yml` 中 `/dev/dri:/dev/dri` 的注释并重启容器（必要时按 `getent group render` 配置 `group_add`），系统设置页可查看当前生效的编码器与推理后端。VAAPI / QSV / OpenCL 三条链路相互独立：OpenCL 失败不影响硬件转码。
 
 ### 进度管理与 CPU / GPU 分工
 
@@ -90,7 +90,7 @@ TZ=Asia/Shanghai
 | `ai_cpu_threads` | OpenCV 推理线程数 | `2` |
 | `cpu_load_limit` | CPU 负载上限（%），超过时暂停派发新任务，`0` 不限载 | `80` |
 
-**N5105 / N5015 等 4 核低功耗 CPU 推荐**：映射 `/dev/dri` → 转码选「GPU 硬件编码（QSV）」、转码并发 1、AI 后端「自动探测」（真实模型推理成功才用 OpenCL GPU，否则回退 CPU）、AI 并发 2、各 CPU 线程数 2、CPU 限载 75%。核显做转码、CPU/GPU 做识别，两条管线并行且不会长期占满 CPU，不影响 NAS 文件共享与其它容器。系统设置页可一键应用该预设。
+**N5105 / N5015 等 4 核低功耗 CPU 推荐**：映射 `/dev/dri` → 转码选「GPU 硬件编码」（自动按 VAAPI → QSV 优先级实测选择）、转码并发 1、AI 后端「自动探测」（真实模型推理成功才用 OpenCL GPU，否则回退 CPU）、AI 并发 2、各 CPU 线程数 2、CPU 限载 75%。核显做转码、CPU/GPU 做识别，两条管线并行且不会长期占满 CPU，不影响 NAS 文件共享与其它容器。系统设置页可一键应用该预设。镜像已固化 VAAPI（iHD 驱动）、oneVPL（QSV）与 OpenCL ICD Loader，容器重建无需重新安装；容器内可执行 `/opt/gpu/check-gpu.sh` 查看完整 GPU 链路诊断。注意：Intel OpenCL GPU Runtime 需单独验证后再固化，OpenCL 失败不影响 VAAPI/QSV 硬件转码。
 
 任务进度页支持对两条管线分别**暂停 / 继续 / 取消排队 / 取消单条**，并展示 `/dev/dri` 节点、OpenCL 设备、实测推理耗时与 CPU 负载；服务重启后未完成的 AI 与转码任务会自动恢复（断点续跑）。
 

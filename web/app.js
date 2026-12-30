@@ -1384,7 +1384,7 @@ const SettingsView = {
       cfg.ai_workers = 2;
       cfg.ai_cpu_threads = 2;
       cfg.cpu_load_limit = 75;
-      ElMessage.info('已填入 N5105 推荐配置，请点击「保存设置」生效（Intel QSV 需映射 /dev/dri）');
+      ElMessage.info('已填入 N5105 推荐配置，请点击「保存设置」生效（Intel VAAPI/QSV 需映射 /dev/dri）');
     }
     async function save() {
       saving.value = true;
@@ -1509,7 +1509,7 @@ const SettingsView = {
               </el-radio-group>
               <div style="color:#9aa8c0;font-size:12px;margin-top:4px">
                 当前生效：<b>{{ info && info.engine && info.engine.transcode ? info.engine.transcode.encoder : (info && info.encoder || '—') }}</b>
-                （{{ info && info.engine && info.engine.transcode ? info.engine.transcode.device.toUpperCase() : 'CPU' }} · 仅 Intel 核显 QSV）
+                （{{ info && info.engine && info.engine.transcode ? info.engine.transcode.device.toUpperCase() : 'CPU' }} · Intel 核显：VAAPI 优先、QSV 兜底，实测通过才启用）
               </div>
             </el-form-item>
             <el-form-item label="转码并行数">
@@ -1560,14 +1560,14 @@ const SettingsView = {
               <el-input-number v-model="cfg.cpu_load_limit" :min="0" :max="100" size="small" />
               <span style="color:#9aa8c0;font-size:12px;margin-left:10px">负载超过该百分比时暂停派发新任务，0 表示不限载</span>
               <div v-if="info && info.engine" style="color:#9aa8c0;font-size:12px;margin-top:4px">
-                /dev/dri：{{ info.engine.transcode.devices && info.engine.transcode.devices.has_render_node ? '已映射' : '未映射（QSV 不可用）' }}
+                /dev/dri：{{ info.engine.transcode.devices && info.engine.transcode.devices.has_render_node ? '已映射' : '未映射（VAAPI / QSV 不可用）' }}
                 · AI 实测后端：{{ info.engine.ai.backend }}（{{ info.engine.ai.probe_ms || '—' }} ms）
                 <span v-if="info.engine.ai.gpu_device"> · {{ info.engine.ai.gpu_device }}</span>
               </div>
             </el-form-item>
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
               <el-button @click="applyN5105Preset">应用 N5105 推荐配置</el-button>
-              <span style="color:#9aa8c0;font-size:12px">核显 QSV 转码 + AI 自动选核显/CPU + 75% 动态限载，GPU / CPU 并行不互抢</span>
+              <span style="color:#9aa8c0;font-size:12px">核显 VAAPI/QSV 转码 + AI 自动选核显/CPU + 75% 动态限载，GPU / CPU 并行不互抢</span>
             </div>
             <el-button type="primary" :loading="saving" @click="save">保存性能设置</el-button>
           </el-form>

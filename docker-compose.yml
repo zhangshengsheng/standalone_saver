@@ -41,15 +41,22 @@ services:
       TZ: "${TZ:-Asia/Shanghai}"
       # 只读外部资源超时（可选）
       PYTHONUNBUFFERED: "1"
+      # Intel VAAPI 用户态驱动（镜像已内置 iHD 驱动）
+      LIBVA_DRIVER_NAME: iHD
+      LIBVA_DRIVERS_PATH: /usr/lib/x86_64-linux-gnu/dri
 
     volumes:
       # 数据持久化；冒号左侧可改为 NAS 路径，例如 /vol1/1000/SmartLock
       - "${DATA_DIR:-./data}:/data"
 
-    # Intel 核显（如 N5015 / N100）启用 QSV 硬件转码时，取消下面 2 行注释，
+    # Intel 核显（如 N5105 / N100）启用 VAAPI / QSV 硬件转码时，取消下面 2 行注释，
     # 并在「系统设置 → 转码设置」中选择「GPU 硬件编码」：
     # devices:
     #   - /dev/dri:/dev/dri
+    # 应用以非 root 用户运行时，若仍无设备权限，取消下面 2 行注释并把 105 改为
+    # 宿主机 `getent group render` 输出中的实际 GID（勿使用 privileged: true）：
+    # group_add:
+    #   - "105"
 
     # 健康检查：未登录也能访问的接口，返回 200 即正常
     healthcheck:
