@@ -16,7 +16,7 @@ from starlette.background import BackgroundTask
 from . import ai as aimod, auth, cloud as cloudsvc, media, progress as prog, resources as res
 from .config import APP_DIR, CONF, conf_update, ensure_dirs
 
-APP_VERSION = "2.7.3"
+APP_VERSION = "2.7.4"
 WEB_DIR = os.path.join(APP_DIR, "web")
 
 app = FastAPI(title="智能锁视频监控中心", version=APP_VERSION, docs_url="/api/docs")
@@ -450,6 +450,8 @@ def ai_status():
                        "ai_backend": str(CONF.get("ai_backend", "auto")),
                        "ai_workers": int(CONF.get("ai_workers", 2)),
                        "ai_cpu_threads": int(CONF.get("ai_cpu_threads", 2)),
+                       "ai_sample_fps": float(CONF.get("ai_sample_fps", 3)),
+                       "ai_max_frames": int(CONF.get("ai_max_frames", 300)),
                        "cpu_load_limit": int(CONF.get("cpu_load_limit", 80))}}
 
 
@@ -614,10 +616,21 @@ def ai_unlink(payload: dict = Body(...)):
 @app.post("/api/ai/config", dependencies=[Depends(authed)])
 def ai_config(payload: dict = Body(...)):
     allowed = ("ai_match_threshold", "ai_recycle_empty", "ai_auto_analyze",
-               "ai_backend", "ai_workers", "ai_cpu_threads", "cpu_load_limit")
+               "ai_backend", "ai_workers", "ai_cpu_threads", "cpu_load_limit",
+               "ai_sample_fps", "ai_max_frames")
     u = {k: payload[k] for k in allowed if k in payload}
     if "ai_backend" in u and u["ai_backend"] not in ("auto", "cpu", "gpu", "openvino"):
         raise HTTPException(400, "ai_backend 仅支持 auto / cpu / gpu / openvino")
+    if "ai_sample_fps" in u:
+        try:
+            u["ai_sample_fps"] = min(10.0, max(0.2, float(u["ai_sample_fps"])))
+        except (TypeError, ValueError):
+            u.pop("ai_sample_fps")
+    if "ai_max_frames" in u:
+        try:
+            u["ai_max_frames"] = min(1000, max(10, int(u["ai_max_frames"])))
+        except (TypeError, ValueError):
+            u.pop("ai_max_frames")
     conf_update(**u)
     if any(k in u for k in ("ai_backend", "ai_workers", "ai_cpu_threads")):
         aimod.sync_workers()

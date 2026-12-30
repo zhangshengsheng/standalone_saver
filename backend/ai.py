@@ -99,7 +99,7 @@ _MATCH_THR_DEFAULT = 0.42         # 正式匹配阈值（保守值，可配置�
 _CLUSTER_THR = 0.50               # 未知人脸跨帧聚类
 _AUTO_THR_MIN = 0.52              # 自动挂样本最低置信
 _SECOND_THR_MIN = 0.38            # 视频级二次确认下限
-MAX_FRAMES = 30
+# MAX_FRAMES 已改为可配置 ai_max_frames（默认 300）+ ai_sample_fps（默认 3fps）
 
 _state = {"downloading": False, "error": "", "done_at": 0}
 _work_q: "queue.Queue[str]" = queue.Queue()
@@ -618,9 +618,12 @@ def _extract_frames(video_path, duration):
     ff = shutil.which("ffmpeg")
     if not ff:
         raise RuntimeError("未安装 ffmpeg")
-    fps = 1.0
-    if duration and duration > 60:
-        fps = max(0.2, round(MAX_FRAMES / duration, 2))
+    # 抽帧密度可配：默认每秒 3 帧（短暂露脸不再落在帧间隙）；
+    # 总帧数上限防止长视频失控（超限按时长摊薄 fps）
+    fps = float(_conf("ai_sample_fps", 3))
+    max_frames = max(10, int(_conf("ai_max_frames", 300)))
+    if duration and duration > 0:
+        fps = max(0.3, min(fps, max_frames / duration))
     tmpd = tempfile.mkdtemp(prefix="aiframes_")
     try:
         r = subprocess.run([ff, "-y", "-loglevel", "error",
@@ -629,6 +632,7 @@ def _extract_frames(video_path, duration):
                             "-i", video_path,
                             # 压到 640 宽会让人脸裁剪严重模糊，提高到 1280（不放大小源）
                             "-vf", f"fps={fps},scale='min(iw,1280)':-2", "-q:v", "3",
+                            "-frames:v", str(max_frames),
                             os.path.join(tmpd, "f_%03d.jpg")],
                            capture_output=True, timeout=120)
         frames = sorted(os.listdir(tmpd))
@@ -682,6 +686,8 @@ def _match_pending_relaxed(conn, feat, thr):
            WHERE p.status='pending' AND p.merged_into IS NULL""").fetchall()
     means = {}
     for r in rows:
+        if not r["embedding"]:  # 迁移失败置空的样本不参与匹配
+            continue
         e = np.frombuffer(r["embedding"], dtype=np.float32)
         if len(e):
             means.setdefault(r["id"], []).append(e)
@@ -895,11 +901,14 @@ def analyze_video(rel, progress_cb=None):
             if img is None:
                 continue
             ts = i / max(1.0, frames / (duration or frames))
-            # 人体检测（HOG，后端缺失时跳过）
+            # 人体检测（HOG，后端缺失时跳过）；降采样到 640 宽提速，帧数×3 后很有必要
             hog = det.get("hog")
             if hog is not None:
                 try:
-                    rects, _w = hog.detectMultiScale(img, winStride=(8, 8), scale=1.05)
+                    hgt2, wid2 = img.shape[:2]
+                    sc = 640 / wid2 if wid2 > 640 else 1.0
+                    himg = _cv2().resize(img, (int(wid2 * sc), int(hgt2 * sc))) if sc < 1.0 else img
+                    rects, _w = hog.detectMultiScale(himg, winStride=(8, 8), scale=1.05)
                     if len(rects):
                         person_hits += 1
                 except Exception:

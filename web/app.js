@@ -1970,7 +1970,8 @@ const AiView = {
     const personQuery = ref('');
     const PAGE_SIZE = 60;
     const cfg = reactive({ ai_match_threshold: 0.363, ai_recycle_empty: false, ai_auto_analyze: false,
-                           ai_backend: 'auto', ai_workers: 2, ai_cpu_threads: 2, cpu_load_limit: 80 });
+                           ai_backend: 'auto', ai_workers: 2, ai_cpu_threads: 2, cpu_load_limit: 80,
+                           ai_sample_fps: 3, ai_max_frames: 300 });
     const analyzing = ref(false);
     const detailDlg = reactive({ open: false, person: null, samples: [], videos: [] });
     const previewRel = ref('');
@@ -2515,6 +2516,14 @@ const AiView = {
                 <el-slider v-model="cfg.ai_match_threshold" :min="0.2" :max="0.8" :step="0.01" class="thr-slider" />
                 <span class="thr-val">{{ Number(cfg.ai_match_threshold).toFixed(3) }}</span>
               </div>
+            </el-form-item>
+            <el-form-item label="抽帧密度">
+              <el-input-number v-model="cfg.ai_sample_fps" :min="0.5" :max="10" :step="0.5" size="small" />
+              <span class="thr-hint">每秒抽几帧分析（帧/秒）。越高越不易漏掉短暂露脸，耗时按比例增加；默认 3</span>
+            </el-form-item>
+            <el-form-item label="帧数上限">
+              <el-input-number v-model="cfg.ai_max_frames" :min="30" :max="1000" :step="30" size="small" />
+              <span class="thr-hint">单个视频最多分析的帧数，防止长视频失控；超限时按视频时长自动摊薄密度</span>
             </el-form-item>
             <el-form-item label="无人进回收站">
               <el-switch v-model="cfg.ai_recycle_empty" />
