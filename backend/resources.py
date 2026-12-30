@@ -178,7 +178,7 @@ def record_issue(source, code, title, reason, detail="", hint="", level="warning
     if should_notify:
         try:
             from . import media
-            media.notify(level, title, message, kind="gpu")
+            media.notify(level, title, message, kind="gpu", force=True)
         except Exception:
             pass
     return should_notify

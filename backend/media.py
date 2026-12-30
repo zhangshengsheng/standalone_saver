@@ -1239,8 +1239,9 @@ def integrity_check():
 
 # ---------------- 通知 ----------------
 
-def notify(level, title, message="", kind="system"):
-    if not CONF.get("notify_web", True):
+def notify(level, title, message="", kind="system", force=False):
+    # GPU 等关键异常不受「站内通知」开关影响，必须送达
+    if not force and not CONF.get("notify_web", True):
         return
     items = runtime_load("notifications", [])
     items.insert(0, {"id": secrets.token_hex(8), "level": level, "title": title,

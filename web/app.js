@@ -9,6 +9,8 @@ const store = reactive({
   system_name: '智能锁视频监控中心',
   version: '',
   unread: 0,
+  notify_desktop: false,
+  lastNotifyTs: 0,
   mi_logged_in: false,
   daemon: false,
   rev: 0,
@@ -37,7 +39,25 @@ async function refreshBadges() {
   try {
     const n = await api('/api/notifications');
     store.unread = n.unread;
+    const items = n.items || [];
+    const latest = items.length ? Number(items[0].ts || 0) : 0;
+    // 新通知到达时弹浏览器桌面提醒（GPU 异常尤其重要）
+    if (store.lastNotifyTs && latest > store.lastNotifyTs && store.notify_desktop
+        && 'Notification' in window && Notification.permission === 'granted') {
+      const fresh = items.filter(x => Number(x.ts || 0) > store.lastNotifyTs);
+      (fresh.length ? fresh : items.slice(0, 1)).slice(0, 3).forEach(x => {
+        try { new Notification(x.title, { body: (x.message || '').slice(0, 200) }); } catch (e) {}
+      });
+    }
+    if (latest) store.lastNotifyTs = latest;
   } catch (e) { /* ignore */ }
+}
+
+function askDesktopNotify() {
+  if (!('Notification' in window)) return Promise.resolve(false);
+  if (Notification.permission === 'granted') return Promise.resolve(true);
+  if (Notification.permission === 'denied') return Promise.resolve(false);
+  return Notification.requestPermission().then(p => p === 'granted');
 }
 
 function fmtSize(n) {
@@ -964,15 +984,26 @@ const NotificationsView = {
     const items = ref([]);
     const unread = ref(0);
     const loading = ref(true);
-    async function load() {
-      loading.value = true;
-      try { const d = await api('/api/notifications'); items.value = d.items; unread.value = d.unread; store.unread = d.unread; }
-      catch (e) { ElMessage.error(e.message); }
+    const filter = ref('all');
+    const shown = computed(() => {
+      if (filter.value === 'gpu') return items.value.filter(x => x.kind === 'gpu' || /GPU/i.test(x.title || ''));
+      if (filter.value === 'unread') return items.value.filter(x => !x.read);
+      return items.value;
+    });
+    const gpuCount = computed(() => items.value.filter(x => x.kind === 'gpu' || /GPU/i.test(x.title || '')).length);
+    let timer = null;
+    async function load(silent = false) {
+      if (!silent) loading.value = true;
+      try {
+        const d = await api('/api/notifications');
+        items.value = d.items; unread.value = d.unread; store.unread = d.unread;
+        if (d.items && d.items.length) store.lastNotifyTs = Number(d.items[0].ts || store.lastNotifyTs);
+      } catch (e) { if (!silent) ElMessage.error(e.message); }
       finally { loading.value = false; }
     }
     async function readAll() {
       await api('/api/notifications/read', { method: 'POST', body: { all: true } });
-      load();
+      load(true);
     }
     async function clearAll() {
       try {
@@ -982,28 +1013,42 @@ const NotificationsView = {
       } catch (e) { if (e !== 'cancel') ElMessage.error(e.message || '操作失败'); }
     }
     function iconOf(n) { return { success: 'CircleCheck', info: 'InfoFilled', warning: 'Warning', error: 'CircleClose' }[n.level] || 'Bell'; }
-    onMounted(load);
-    return { items, unread, loading, load, readAll, clearAll, iconOf };
+    function isGpu(n) { return n.kind === 'gpu' || /GPU/i.test(n.title || ''); }
+    function openDiagnostics() { location.hash = '/tasks'; }
+    onMounted(() => { load(); timer = setInterval(() => load(true), 5000); });
+    onUnmounted(() => { if (timer) clearInterval(timer); });
+    return { items, shown, unread, gpuCount, filter, loading, load, readAll, clearAll, iconOf, isGpu, openDiagnostics };
   },
   template: `
   <div v-loading="loading">
     <div class="page-head">
-      <div><div class="title">消息通知</div><div class="desc">录像保存、存储告警与设备异常等系统通知</div></div>
+      <div><div class="title">消息通知</div><div class="desc">录像保存、存储告警、GPU 调用异常与设备异常等系统通知</div></div>
       <div class="tools">
         <el-button @click="readAll" :disabled="!unread">全部标为已读</el-button>
         <el-button @click="clearAll" plain>清空通知</el-button>
       </div>
     </div>
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px;flex-wrap:wrap">
+      <el-radio-group v-model="filter" size="small">
+        <el-radio-button value="all">全部（{{ items.length }}）</el-radio-button>
+        <el-radio-button value="unread">未读（{{ unread }}）</el-radio-button>
+        <el-radio-button value="gpu">GPU 异常（{{ gpuCount }}）</el-radio-button>
+      </el-radio-group>
+      <el-button v-if="gpuCount" size="small" type="warning" plain @click="openDiagnostics">查看 GPU 诊断与原因</el-button>
+    </div>
     <div class="panel">
-      <div v-if="!items.length"><el-empty description="暂无通知" /></div>
-      <div v-for="n in items" :key="n.id" class="notice-item">
+      <div v-if="!shown.length"><el-empty description="暂无通知" /></div>
+      <div v-for="n in shown" :key="n.id" class="notice-item">
         <div class="nico" :class="n.level"><el-icon><component :is="iconOf(n)" /></el-icon></div>
         <div style="flex:1">
           <div class="nt">
             <span v-if="!n.read" class="unread-dot"></span>{{ n.title }}
+            <el-tag v-if="isGpu(n)" size="small" type="danger" effect="plain" style="margin-left:8px">GPU 异常</el-tag>
           </div>
           <div class="nm">{{ n.message }}</div>
-          <div class="ntime">{{ n.time }}</div>
+          <div class="ntime">{{ n.time }}
+            <el-button v-if="isGpu(n)" link type="warning" size="small" style="margin-left:10px" @click="openDiagnostics">查看诊断详情</el-button>
+          </div>
         </div>
       </div>
     </div>
@@ -1344,9 +1389,17 @@ const SettingsView = {
     async function save() {
       saving.value = true;
       try {
+        if (cfg.notify_desktop) {
+          const ok = await askDesktopNotify();
+          if (!ok) {
+            cfg.notify_desktop = false;
+            ElMessage.warning('浏览器未授权桌面通知，已保持关闭；可在浏览器站点权限中开启');
+          }
+        }
         const d = await api('/api/settings', { method: 'POST', body: cfg });
         ElMessage.success('设置已保存');
         store.system_name = d.config.system_name;
+        store.notify_desktop = !!d.config.notify_desktop;
       } catch (e) { ElMessage.error(e.message); }
       finally { saving.value = false; }
     }
@@ -2422,8 +2475,16 @@ const Shell = {
     const route = ref(parseHash());
     const go = (p) => { location.hash = p; };
     const onHash = () => { route.value = parseHash(); };
-    onMounted(() => window.addEventListener('hashchange', onHash));
-    onUnmounted(() => window.removeEventListener('hashchange', onHash));
+    let poll = null;
+    onMounted(() => {
+      window.addEventListener('hashchange', onHash);
+      refreshBadges();
+      poll = setInterval(() => { if (store.authed) refreshBadges(); }, 10000);
+    });
+    onUnmounted(() => {
+      window.removeEventListener('hashchange', onHash);
+      if (poll) clearInterval(poll);
+    });
     const current = computed(() => VIEWS[route.value]
       || (route.value.startsWith('/ai') ? AiView : DashboardView));
     const currentRoute = computed(() =>
@@ -2489,6 +2550,7 @@ const App = {
         store.authed = s.authed;
         store.system_name = s.system_name || store.system_name;
         store.version = s.version || '';
+        store.notify_desktop = !!s.notify_desktop;
       } catch (e) { /* ignore */ }
       finally { ready.value = true; }
       if (store.authed) refreshBadges();
