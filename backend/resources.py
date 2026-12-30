@@ -38,9 +38,14 @@ def cpu_capacity():
 
 
 def cpu_load_pct():
-    """1 分钟负载相对可用核数的百分比。"""
+    """1 分钟负载相对可用核数的百分比。
+
+    loadavg 读到的是宿主机全局值（容器共享 /proc/loadavg），
+    分母必须同为宿主核数——用 cgroup 容器配额做分母会把
+    其它容器/宿主自身负载算进本容器，导致限载永久触发、
+    AI 任务无限排队。"""
     try:
-        return round(os.getloadavg()[0] / max(0.5, cpu_capacity()) * 100, 1)
+        return round(os.getloadavg()[0] / max(0.5, float(os.cpu_count() or 1)) * 100, 1)
     except Exception:
         return 0.0
 
@@ -59,14 +64,17 @@ def throttled():
 
 
 def wait_capacity(should_stop=lambda: False, max_wait=30.0):
-    """负载超限时暂停新任务派发，等负载回落；返回 False 表示需要停止。"""
+    """负载超限时暂停新任务派发，等负载回落。
+
+    最多等 max_wait 秒：超时后放行任务（低优先级 yield_cpu
+    本身就在控制占用），避免宿主持续高负载把队列永久饿死。"""
     if not throttled():
         return not should_stop()
     waited = 0.0
     while throttled() and not should_stop() and waited < max_wait:
         time.sleep(1.5)
         waited += 1.5
-    return not should_stop() and not throttled()
+    return not should_stop()
 
 
 def yield_cpu(seconds=0.01):
