@@ -1961,6 +1961,7 @@ const AiView = {
     const persons = ref([]);
     const pending = ref([]);
     const reviews = ref([]);
+    const allPersons = ref([]);
     const videos = ref([]);
     const videoCat = ref('all');
     const videoPage = ref(1);
@@ -2027,6 +2028,11 @@ const AiView = {
         const d = await api('/api/ai/reviews?status=pending');
         reviews.value = (d.items || []).map(r => ({ ...r, _choice: '', _name: '' }));
       } catch (e) { reviews.value = []; }
+      try {  // 人员库全量列表：候选只是 top 命中，库里其他人也要能选
+        const kn = (await api('/api/ai/persons?status=known')).items;
+        const pd = (await api('/api/ai/persons?status=pending')).items;
+        allPersons.value = [...(kn || []), ...(pd || [])];
+      } catch (e) { allPersons.value = []; }
     }
     async function resolveReview(r, action) {
       try {
@@ -2081,6 +2087,21 @@ const AiView = {
     async function saveCfg() {
       await api('/api/ai/config', { method: 'POST', body: { ...cfg } });
       ElMessage.success('已保存');
+    }
+    async function unlinkVideo(v) {
+      try {
+        await ElMessageBox.confirm(
+          `取消「${detailDlg.person.name}」与这条录像的关联？（样本不受影响）`,
+          '取消关联', { type: 'warning' });
+      } catch (e) { return; }
+      try {
+        await api('/api/ai/unlink', { method: 'POST',
+          body: { person_id: detailDlg.person.id, video_rel: v.rel } });
+        ElMessage.success('已取消关联');
+        detailDlg.videos = (await api('/api/ai/person-videos?person_id=' + detailDlg.person.id)).items;
+        persons.value = (await api('/api/ai/persons?status=known')).items;
+        pending.value = (await api('/api/ai/persons?status=pending')).items;
+      } catch (e) { ElMessage.error(e.message); }
     }
     async function openPerson(p) {
       detailDlg.person = p;
@@ -2175,7 +2196,7 @@ const AiView = {
              saveCfg, openPerson, renamePerson, ignorePerson, mergePerson, delSample,
              catCount, analyzedTotal, mergeSameNames, openVideoDetail, refreshVideoDlg, filterCat,
              openPlayer, previewRel, fmtSize, fmtDuration, SearchIcon, pvHover, pvCache, personHover, personLeave,
-             reviews, loadReviews, resolveReview, fmtTs };
+             reviews, allPersons, loadReviews, resolveReview, unlinkVideo, fmtTs };
   },
   template: `
   <div v-loading="loading" class="page">
@@ -2355,7 +2376,8 @@ const AiView = {
           </div>
           <div v-for="r in reviews" :key="r.id"
                style="display:flex;gap:16px;padding:16px 0;border-bottom:1px solid rgba(139,152,173,.14);align-items:flex-start">
-            <div style="width:120px;height:120px;flex:none;border-radius:10px;overflow:hidden;background:rgba(139,152,173,.12)">
+            <div style="width:120px;height:120px;flex:none;border-radius:10px;overflow:hidden;background:rgba(139,152,173,.12);cursor:pointer"
+                 title="点击查看视频对应时间点" @click="openPlayer(r.video_rel, r.ts)">
               <img :src="'/api/ai/review-snapshot?id=' + r.id"
                    style="width:100%;height:100%;object-fit:cover" />
             </div>
@@ -2377,6 +2399,13 @@ const AiView = {
                 </el-radio>
                 <el-radio value="__new__">新人员</el-radio>
               </el-radio-group>
+              <el-select v-model="r._choice" size="small" filterable clearable
+                         placeholder="或从人员库选择…"
+                         style="width:190px;margin-left:10px;vertical-align:middle">
+                <el-option v-for="p in allPersons" :key="p.id"
+                           :label="p.name + (p.status === 'pending' ? '（待确认人员）' : '')"
+                           :value="String(p.id)" />
+              </el-select>
               <div v-if="r._choice === '__new__'" style="margin-top:8px">
                 <el-input v-model="r._name" size="small" placeholder="新人员名称" style="width:220px" />
               </div>
@@ -2564,6 +2593,8 @@ const AiView = {
                 <div class="meta">
                   <div class="t">{{ v.event_time || v.name }}</div>
                   <div>{{ v.event_label }} · {{ fmtDuration(v.duration) }}</div>
+                  <el-button size="small" text type="danger" style="margin-left:-6px"
+                             @click.stop="unlinkVideo(v)">取消关联</el-button>
                 </div>
               </div>
             </div>

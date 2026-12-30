@@ -1428,6 +1428,34 @@ def merge_same_names():
     return {"merged": merged, "skipped": skipped}
 
 
+def unlink_video_person(person_id, video_rel):
+    """取消人员与录像的关联，并按剩余关联重算该录像分类。
+
+    用于纠错：确认归属错了、或自动匹配挂错时，先解绑再处理样本。
+    """
+    conn = db()
+    n = conn.execute("SELECT COUNT(*) c FROM video_person WHERE video_rel=? AND person_id=?",
+                     (video_rel, person_id)).fetchone()["c"]
+    if not n:
+        conn.close()
+        return False
+    conn.execute("DELETE FROM video_person WHERE video_rel=? AND person_id=?",
+                 (video_rel, person_id))
+    sts = [x["status"] for x in conn.execute(
+        """SELECT p.status FROM video_person vp JOIN persons p ON p.id=vp.person_id
+           WHERE vp.video_rel=? AND p.merged_into IS NULL""", (video_rel,)).fetchall()]
+    cat = "UNKNOWN"
+    if sts:
+        if all(s == "known" for s in sts):
+            cat = "KNOWN"
+        elif any(s == "known" for s in sts):
+            cat = "MULTIPLE"
+    conn.execute("UPDATE video_ai SET category=? WHERE rel=?", (cat, video_rel))
+    conn.commit()
+    conn.close()
+    return True
+
+
 def person_videos(person_id):
     """某人员关联的全部录像（含 AI 分类与缩略图信息）。"""
     from . import media

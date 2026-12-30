@@ -16,7 +16,7 @@ from starlette.background import BackgroundTask
 from . import ai as aimod, auth, cloud as cloudsvc, media, progress as prog, resources as res
 from .config import APP_DIR, CONF, conf_update, ensure_dirs
 
-APP_VERSION = "2.6.4"
+APP_VERSION = "2.6.5"
 WEB_DIR = os.path.join(APP_DIR, "web")
 
 app = FastAPI(title="智能锁视频监控中心", version=APP_VERSION, docs_url="/api/docs")
@@ -596,6 +596,17 @@ def ai_review_resolve(payload: dict = Body(...)):
     media.op_log("AI 人脸确认", f"条目 {rid} -> {r.get('action')} "
                                  f"pid={r.get('pid') or ''}")
     return r
+
+
+@app.post("/api/ai/unlink", dependencies=[Depends(authed)])
+def ai_unlink(payload: dict = Body(...)):
+    pid = int(payload.get("person_id") or 0)
+    rel = (payload.get("video_rel") or "").strip()
+    if not pid or not rel:
+        raise HTTPException(400, "缺少人员或录像参数")
+    ok = aimod.unlink_video_person(pid, rel)
+    media.op_log("AI 取消关联", f"人员 {pid} × {rel} -> {'ok' if ok else '不存在'}")
+    return {"ok": ok}
 
 
 @app.post("/api/ai/config", dependencies=[Depends(authed)])
