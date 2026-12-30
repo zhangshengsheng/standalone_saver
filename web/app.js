@@ -2084,6 +2084,14 @@ const AiView = {
       ElMessage.success('已加入分析队列');
       poll();
     }
+    async function reanalyze(v) {
+      try {
+        await ElMessageBox.confirm(
+          '按当前人员库重新分析该录像？识别结果与人员关联会以本次人员库为准重建。',
+          '重新分析', { type: 'warning' });
+      } catch (e) { return; }
+      await analyzeOne(v.rel);
+    }
     async function saveCfg() {
       await api('/api/ai/config', { method: 'POST', body: { ...cfg } });
       ElMessage.success('已保存');
@@ -2192,7 +2200,7 @@ const AiView = {
     return { st, loading, persons, pending, filteredPersons, personQuery, videos, videoCat, videoPage,
              videosTotal, allTotal, unanalyzedTotal, progressPct, PAGE_SIZE,
              cfg, analyzing, detailDlg, videoDlg, TABS, tab, goTab,
-             catLabels, catColors, load, loadVideos, downloadModels, analyzeAll, analyzeOne,
+             catLabels, catColors, load, loadVideos, downloadModels, analyzeAll, analyzeOne, reanalyze, 
              saveCfg, openPerson, renamePerson, ignorePerson, mergePerson, delSample,
              catCount, analyzedTotal, mergeSameNames, openVideoDetail, refreshVideoDlg, filterCat,
              openPlayer, previewRel, fmtSize, fmtDuration, SearchIcon, pvHover, pvCache, personHover, personLeave,
@@ -2443,7 +2451,8 @@ const AiView = {
                 <div class="ai-acts">
                   <span v-if="!v.ai" class="ai-act" @click.stop="analyzeOne(v.rel)" title="立即分析该录像">
                     <el-icon><VideoPlay /></el-icon> 分析</span>
-                  <span v-else-if="v.ai.category === 'ERROR'" class="ai-act warn" @click.stop="analyzeOne(v.rel)" title="重新分析">
+                  <span v-else class="ai-act" :class="{ warn: v.ai.category === 'ERROR' }"
+                        @click.stop="reanalyze(v)" title="按当前人员库重新分析该录像（旧关联会被重建）">
                     <el-icon><Refresh /></el-icon> 重析</span>
                   <span class="ai-act" @click.stop="openVideoDetail(v)" title="查看识别到的人员并编辑面孔">
                     <el-icon><Edit /></el-icon> 人员 / 面孔</span>
