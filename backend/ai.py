@@ -644,15 +644,16 @@ def _save_face_snapshot(img, box):
     return p
 
 
-def _face_clarity(img, box):
-    """评估人脸裁剪清晰度。返回 (是否可用, 清晰度因子 0~1, 相似度加权分)。
-    Laplacian 方差低说明运动模糊/离焦，这类面孔入库只会污染人脸库。"""
+def _face_clarity(img, box, min_size=40):
+    """评估人脸裁剪清晰度。返回 (是否可用, 清晰度因子 0~1)。
+    Laplacian 方差低说明运动模糊/离焦，这类面孔入库只会污染人脸库；
+    min_size 放宽时用于「出现证据」判断（远处小脸允许记录出现，但不许挂样本）。"""
     cv2 = _cv2()
     x, y, w, h = [int(v) for v in box[:4]]
     hgt, wid = img.shape[:2]
     x, y = max(0, x), max(0, y)
     w, h = min(w, wid - x), min(h, hgt - y)
-    if w < 40 or h < 40:  # 面孔太小，裁剪必然模糊
+    if w < min_size or h < min_size:  # 面孔太小，裁剪必然模糊
         return False, 0.0
     crop = img[y:y + h, x:x + w]
     try:
@@ -744,18 +745,19 @@ def analyze_video(rel, progress_cb=None):
                             feat = np.array(det["sface"].feature(aligned), dtype=np.float32).flatten()
                     except Exception:
                         continue
+                    # 清晰度先行：糊脸/低对比面孔的特征不可靠，既不能作为
+                    # 「本人出现过」的证据（会关联错视频），更不能入库挂样本
+                    ok_c, cf = _face_clarity(img, frow, min_size=30)
                     pid, sim, is_match = _match_person(conn, feat)
-                    if is_match:
+                    if is_match and ok_c:
                         rec = matched.setdefault(pid, [ts, ts, sim])
                         rec[0] = min(rec[0], ts)
                         rec[1] = max(rec[1], ts)
                         rec[2] = max(rec[2], sim)
                         conn.execute(
                             "UPDATE persons SET updated_at=? WHERE id=?", (now, pid))
-                    else:
-                        ok_c, cf = _face_clarity(img, frow)
-                        if ok_c:  # 模糊/过小面孔不入库，避免污染人脸库
-                            unknown_feats.append((feat, ts, score * cf, frow, img))
+                    elif not is_match and ok_c:  # 模糊/过小面孔不入库，避免污染人脸库
+                        unknown_feats.append((feat, ts, score * cf, frow, img))
         report("写入识别结果", 96)
         conn.commit()
     except InterruptedError:
@@ -779,7 +781,10 @@ def analyze_video(rel, progress_cb=None):
         "SELECT COUNT(*) c FROM persons WHERE status='known' AND merged_into IS NULL"
     ).fetchone()["c"]
     briefs = _person_briefs(conn)
-    borderline_thr = thr + 0.05   # 匹配成功但贴近阈值同样需要人工把关
+    # 自动挂样本的高门槛：监控场景侧脸/糊脸下，不同人的余弦相似度 0.4~0.5
+    # 很常见，只过正式阈值（0.363）就把样本挂到已知人员名下，等于把别人
+    # 挂到本人头上——挂错的样本会污染均值向量，让后续匹配滚雪球式恶化
+    auto_thr = max(thr + 0.12, 0.48)
 
     # 重分析时以本次结果为准：先清掉该视频的旧关联、旧样本与未处理确认条目，
     # 之前误并进来的脏样本（不相干视频的样本）一并清除，孤儿待确认人员回收
@@ -821,16 +826,19 @@ def analyze_video(rel, progress_cb=None):
         feat, ts, q, box, img = c["feat"], c["ts"], c["q"], c["box"], c["img"]
         pid, sim, is_match = _match_person(conn, feat)
         if is_match:
-            # 匹配已有人员：每视频每人只补 1 张最清晰样本，不塞糊脸
-            if pid in matched:
-                rec = matched[pid]
-                rec[0], rec[1] = min(rec[0], ts), max(rec[1], ts)
-                rec[2] = max(rec[2], sim)
-            elif _add_sample(conn, pid, rel, ts, img, box, q, feat, now):
-                if _person_status(conn, pid) == "pending":
-                    matched[pid] = [ts, ts, max(sim, 0.0)]
-            if known_cnt and sim < borderline_thr:
-                c["review"] = True   # 勉强匹配也让人工复核
+            if sim >= auto_thr:
+                # 高置信匹配：每视频每人只补 1 张最清晰样本，不塞糊脸
+                if pid in matched:
+                    rec = matched[pid]
+                    rec[0], rec[1] = min(rec[0], ts), max(rec[1], ts)
+                    rec[2] = max(rec[2], sim)
+                elif _add_sample(conn, pid, rel, ts, img, box, q, feat, now):
+                    if _person_status(conn, pid) == "pending":
+                        matched[pid] = [ts, ts, max(sim, 0.0)]
+            else:
+                # 勉强匹配：不自动挂样本、不记关联，转人工复核把关。
+                # 样本是身份的根基，宁可让用户点一次确认，也不挂错。
+                c["review"] = True
         else:
             rel_pid, rel_sim = _match_pending_relaxed(conn, feat, thr)
             if rel_pid:  # 同一人不同角度 → 归并到已有待确认人员
