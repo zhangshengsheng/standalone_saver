@@ -48,6 +48,9 @@ services:
     volumes:
       # 数据持久化；冒号左侧可改为 NAS 路径，例如 /vol1/1000/SmartLock
       - "${DATA_DIR:-./data}:/data"
+      # 首页 GPU 状态面板读显卡频率节点需要；挂载后无需重启数据卷以外的部分。
+      # 若启用核显加速后面板仍提示"无频率节点"，取消下一行注释：
+      # - /sys/class/drm:/sys/class/drm:ro
 
     # Intel 核显（如 N5105 / N100）启用硬件加速时，取消下面 2 行注释：
     #   - 转码：VAAPI / QSV 硬件编码（「系统设置 → 转码设置」选「GPU 硬件编码」）

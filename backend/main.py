@@ -16,7 +16,7 @@ from starlette.background import BackgroundTask
 from . import ai as aimod, auth, cloud as cloudsvc, media, progress as prog, resources as res
 from .config import APP_DIR, CONF, conf_update, ensure_dirs
 
-APP_VERSION = "2.6.2"
+APP_VERSION = "2.6.3"
 WEB_DIR = os.path.join(APP_DIR, "web")
 
 app = FastAPI(title="智能锁视频监控中心", version=APP_VERSION, docs_url="/api/docs")
@@ -696,42 +696,49 @@ def _gpu_sysfs():
     """读取 Intel 核显运行状态（sysfs）。
     占用率为近似估算：GPU 空闲自动降频、满载趋近最大频率，
     当前频率/最大频率可作「是否在干活」的活跃度指示；
-    显存来自 mem_info_vram_*（内核较新时才有）。"""
+    显存来自 mem_info_vram_*（内核较新时才有）。
+    频率节点命名随内核/驱动（i915/xe）变化，递归扫描卡片目录适配。"""
     import glob as _glob
-    card = None
-    for c in sorted(_glob.glob("/sys/class/drm/card*")):
-        if os.path.isdir(os.path.join(c, "gt")) or \
-                os.path.isfile(os.path.join(c, "gt_cur_freq_mhz")):
-            card = c
-            break
-    if not card:
-        return {"available": False, "reason": "未找到 GPU sysfs 节点"}
-    freq = mx = 0
-    for base in (os.path.join(card, "gt", "gt0"), card):
+
+    def _rd(p):
         try:
-            f = int((open(os.path.join(base, "cur_freq_mhz")).read() or "0").strip() or 0)
-            m = int((open(os.path.join(base, "max_freq_mhz")).read() or "0").strip() or 0)
-            if m > 0:
-                freq, mx = f, m
-                break
+            v = open(p).read().strip()
+            return int(v) if v else 0
         except (OSError, ValueError):
-            continue
-    if mx <= 0:
-        return {"available": False, "reason": "sysfs 无 GPU 频率信息"}
-    vram_u = vram_t = 0
-    dev = os.path.join(card, "device")
-    try:
-        vram_u = int((open(os.path.join(dev, "mem_info_vram_used")).read() or "0").strip() or 0)
-        vram_t = int((open(os.path.join(dev, "mem_info_vram_total")).read() or "0").strip() or 0)
-    except (OSError, ValueError):
-        pass
-    try:
-        dev_id = (open(os.path.join(dev, "device")).read() or "").strip()
-    except OSError:
-        dev_id = ""
-    return {"available": True, "freq_mhz": freq, "max_mhz": mx,
-            "load": min(100, round(freq / mx * 100)),
-            "vram_used": vram_u, "vram_total": vram_t, "device_id": dev_id}
+            return 0
+
+    for card in sorted(_glob.glob("/sys/class/drm/card[0-9]*")):
+        freq = mx = 0
+        vram_u = vram_t = 0
+        dev = os.path.join(card, "device")
+        # 递归找频率节点：i915 老内核 gt/gt0/cur_freq_mhz，
+        # 新内核/xe 可能是 gt/gt0/freq0/... 或 device/tile0/gt0/freq/...
+        for root, _dirs, files in os.walk(card):
+            for fn in files:
+                if "cur_freq" in fn or "act_freq" in fn:
+                    v = _rd(os.path.join(root, fn))
+                    if v > 0 and freq == 0:
+                        freq = v
+                elif "max_freq" in fn or "rp0_freq" in fn or "rp0" in fn:
+                    v = _rd(os.path.join(root, fn))
+                    if v > mx:
+                        mx = v
+            if mx > 0 and freq > 0:
+                break
+        if mx <= 0:
+            continue  # 该卡片没有频率节点（如虚拟卡），试下一张
+        vram_u = _rd(os.path.join(dev, "mem_info_vram_used"))
+        vram_t = _rd(os.path.join(dev, "mem_info_vram_total"))
+        try:
+            dev_id = (open(os.path.join(dev, "device")).read() or "").strip()
+        except OSError:
+            dev_id = ""
+        return {"available": True, "freq_mhz": freq, "max_mhz": mx,
+                "load": min(100, round(freq / mx * 100)),
+                "vram_used": vram_u, "vram_total": vram_t, "device_id": dev_id}
+    return {"available": False,
+            "reason": "sysfs 无 GPU 频率节点（若已映射 /dev/dri 仍不显示，"
+                      "请在 compose 挂载 /sys/class/drm 只读）"}
 
 
 @app.get("/api/gpu", dependencies=[Depends(authed)])
