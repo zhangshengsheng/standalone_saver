@@ -408,6 +408,17 @@ def init_db():
       resolved_at INTEGER
     );
     """)
+    # 旧库补列：CREATE TABLE IF NOT EXISTS 不会给已存在的表增加新列，
+    # v2.6.0 新增的 embedding/model_version 在老数据库里会缺列，
+    # 导致分析时 IndexError: No item with that key
+    for _tbl, _col, _decl in (
+        ("face_samples", "embedding", "BLOB"),
+        ("face_samples", "model_version", "TEXT DEFAULT ''"),
+        ("face_reviews", "embedding", "BLOB"),
+    ):
+        _cols = {r[1] for r in conn.execute(f"PRAGMA table_info({_tbl})").fetchall()}
+        if _col not in _cols:
+            conn.execute(f"ALTER TABLE {_tbl} ADD COLUMN {_col} {_decl}")
     conn.commit()
     conn.close()
 
@@ -768,7 +779,7 @@ def migrate_embeddings(det):
             "SELECT COUNT(*) c FROM face_samples WHERE " + sample_cond,
             (MODEL_TAG, _FEAT_DIM * 4)).fetchone()["c"]
         revs = conn.execute(
-            "SELECT id, snapshot FROM face_reviews WHERE status='pending'").fetchall()
+            "SELECT id, snapshot, embedding FROM face_reviews WHERE status='pending'").fetchall()
         rev_stale = [r for r in revs
                      if not r["embedding"] or len(r["embedding"]) != _FEAT_DIM * 4]
         if stale_n == 0 and not rev_stale:
