@@ -1595,7 +1595,7 @@ const SettingsView = {
               <div style="color:#9aa8c0;font-size:12px;margin-top:4px">
                 当前生效：<b>{{ info && info.engine && info.engine.ai ? info.engine.ai.backend : '—' }}</b>
                 <span v-if="info && info.engine && info.engine.ai && info.engine.ai.ov_info && info.engine.ai.ov_info.ov_version">
-                  · OpenVINO {{ info.engine.ai.ov_info.ov_version.split('-')[0] }} · 交叉校验 SFace 余弦 {{ info.engine.ai.ov_info.sface_cosine }}
+                  · OpenVINO {{ info.engine.ai.ov_info.ov_version.split('-')[0] }} · 交叉校验特征余弦 {{ info.engine.ai.ov_info.feat_cosine }}
                 </span>
                 <span v-if="info && info.engine && info.engine.ai && info.engine.ai.fallback" style="color:#ff9aab">（GPU 调用失败，已回退 CPU · 详见上方告警）</span>
                 <span>· 自动探测优先 OpenVINO GPU（静态 shape + GPU/CPU 交叉校验），未通过时回退 OpenCL / CPU</span>
@@ -2494,9 +2494,11 @@ const AiView = {
           <div class="card-title">识别引擎与设置</div>
           <div class="ai-model-row"><span>YuNet · 人脸检测</span>
             <span :style="{ color: st.models.yunet.ready ? '#6ee7c2' : '#ffcf8a' }">{{ st.models.yunet.ready ? (st.builtin ? '镜像内置' : '就绪') : '未下载' }}</span></div>
-          <div class="ai-model-row"><span>SFace · 特征识别</span>
+          <div class="ai-model-row"><span>ArcFace · 特征识别（512 维）</span>
+            <span :style="{ color: st.models.arcface && st.models.arcface.ready ? '#6ee7c2' : '#ffcf8a' }">{{ st.models.arcface && st.models.arcface.ready ? (st.builtin ? '镜像内置' : '就绪') : '未下载' }}</span></div>
+          <div class="ai-model-row"><span>SFace · 人脸对齐（不再做特征）</span>
             <span :style="{ color: st.models.sface.ready ? '#6ee7c2' : '#ffcf8a' }">{{ st.models.sface.ready ? (st.builtin ? '镜像内置' : '就绪') : '未下载' }}</span></div>
-          <div class="ai-model-row"><span>OpenCV 推理引擎</span>
+          <div class="ai-model-row"><span>OpenCV 推理引擎（CPU 回退）</span>
             <span :style="{ color: st.opencv ? '#6ee7c2' : '#ff9aab' }">{{ st.opencv ? '已安装' : '未安装' }}</span></div>
           <div class="ai-model-row"><span>实际推理设备</span>
             <span :style="{ color: st.engine && st.engine.device === 'gpu' ? '#6ee7c2' : '#8b98ad' }">
@@ -2557,7 +2559,7 @@ const AiView = {
               <el-button type="primary" size="small" @click="saveCfg">保存设置</el-button>
             </el-form-item>
           </el-form>
-          <div style="color:var(--text-3);font-size:12px">0.363 为 SFace 默认阈值，调低更容易匹配，调高更严格</div>
+          <div style="color:var(--text-3);font-size:12px">0.42 为 ArcFace（512 维）默认匹配阈值，调低更容易匹配，调高更严格；换模型后旧阈值不可复用</div>
         </div>
       </template>
 
