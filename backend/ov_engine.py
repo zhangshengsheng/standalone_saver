@@ -56,16 +56,33 @@ def _compile_configs():
     return cfgs
 
 
-def _err_tail(e, limit=900):
-    """提取编译报错的关键尾部。OpenVINO 的 ProgramBuilder 报错后面跟着的
-    OpenCL build log（含具体失败 kernel/行号）才是定位关键，而消息头部
-    是固定的异常包装，价值不大。"""
-    s = str(e)
-    lines = [ln.strip() for ln in s.splitlines()
-             if "error" in ln.lower() or "[gpu]" in ln.lower()]
-    if lines:
-        return " | ".join(dict.fromkeys(lines))[-limit:]
-    return s[-limit:]
+def _err_tail(e, limit=1400):
+    """编译报错原样取尾部：OpenVINO 的 ProgramBuilder 异常消息通常以
+    "Program build log: <OpenCL 编译日志>" 结尾，尾部正是定位关键。
+    之前的按行过滤会把不含 error/[gpu] 的 build log 行丢掉。"""
+    return str(e)[-limit:]
+
+
+def _gpu_device_info(core, dev="GPU"):
+    """GPU 插件实际看到的设备信息（用于编译失败时判断驱动枚举是否正确）。"""
+    info = []
+    try:
+        from openvino.properties import device as devprops
+    except Exception:
+        devprops = None
+    for label in ("full_name", "arch"):
+        try:
+            v = getattr(devprops, label, None) if devprops else None
+            if v is not None:
+                info.append(f"{label}={core.get_property(dev, v)}")
+        except Exception:
+            pass
+    for prop in ("OPENCL_VERSION", "GPU_DEVICE_TOTAL_MEM_SIZE"):
+        try:
+            info.append(f"{prop}={core.get_property(dev, prop)}")
+        except Exception:
+            pass
+    return "; ".join(info)
 
 
 def _cache_dir():
@@ -190,7 +207,13 @@ class OvEngine:
             except Exception as e:
                 self.compile_tries.append(f"{name}: {_err_tail(e)}")
         if yunet_gpu is None:
-            raise OvError("GPU 编译全部失败（" + device + "）。各配置报错："
+            try:
+                devinfo = _gpu_device_info(core, device)
+            except Exception:
+                devinfo = ""
+            raise OvError("GPU 编译全部失败（" + device
+                          + (f"；设备: {devinfo}" if devinfo else "")
+                          + "）。各配置报错："
                           + " ◆ ".join(self.compile_tries))
         self.yunet_gpu, self.sface_gpu = yunet_gpu, sface_gpu
         self.compile_config = chosen_cfg

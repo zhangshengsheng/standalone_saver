@@ -81,6 +81,33 @@ echo "===== OPENCL ====="
 command -v clinfo >/dev/null 2>&1 && clinfo | grep -E 'Platform Name|Device Name|Device Vendor' || echo "clinfo not installed"
 echo "===== OPENVINO ====="
 python -c "import openvino as ov; c=ov.Core(); print('openvino', ov.__version__); print('devices:', ', '.join(c.get_available_devices()) or '(none)')" 2>&1
+echo "===== ICD LIBS MISSING CHECK ====="
+ldd /usr/lib/x86_64-linux-gnu/intel-opencl/libigdrcl_legacy1.so 2>&1 | grep -i "not found" || echo "libigdrcl_legacy1.so 依赖完整"
+echo "===== OPENCL TINY KERNEL COMPILE TEST ====="
+python - <<'PYEOF' 2>&1
+import traceback
+try:
+    import numpy as np
+    import openvino as ov
+    from openvino import opset13 as op
+    core = ov.Core()
+    if "GPU" not in [d.upper() for d in core.get_available_devices()]:
+        print("SKIP: OpenVINO 未枚举到 GPU")
+    else:
+        # 1x4x8x8 输入 → ReLU → 输出的微小图：区分"驱动编译环境坏了"
+        # （微小图也失败）与"模型算子不兼容"（微小图成功、真模型失败）
+        p = op.parameter([1, 4, 8, 8], np.float32, "x")
+        r = op.result(op.relu(p))
+        model = ov.Model([r], [p], "tiny_relu")
+        try:
+            core.compile_model(model, "GPU")
+            print("tiny kernel -> 编译成功：驱动编译环境正常，问题出在模型的算子/规模")
+        except Exception as e:
+            print("tiny kernel -> 编译失败：驱动编译环境本身有问题（IGC/依赖），完整报错：")
+            print(str(e)[-1500:])
+except Exception:
+    traceback.print_exc()
+PYEOF
 echo "===== OPENVINO MODEL COMPILE TEST ====="
 python - <<'PYEOF' 2>&1
 import glob, traceback
