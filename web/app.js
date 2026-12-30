@@ -2071,9 +2071,14 @@ const AiView = {
       }, 3000);
     }
     async function analyzeAll() {
+      try {
+        await ElMessageBox.confirm(
+          '重新分析全部录像（含已分析的）？识别结果会按当前人员库重建，' +
+          '视频较多时需要较长时间。', '分析全部录像', { type: 'warning' });
+      } catch (e) { return; }
       analyzing.value = true;
       try {
-        const r = await api('/api/ai/analyze', { method: 'POST', body: {} });
+        const r = await api('/api/ai/analyze', { method: 'POST', body: { all: true } });
         ElMessage.success(`已加入 ${r.queued} 条分析任务`);
         poll();
       } catch (e) { ElMessage.error(e.message); }

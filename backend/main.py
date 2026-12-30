@@ -16,7 +16,7 @@ from starlette.background import BackgroundTask
 from . import ai as aimod, auth, cloud as cloudsvc, media, progress as prog, resources as res
 from .config import APP_DIR, CONF, conf_update, ensure_dirs
 
-APP_VERSION = "2.6.7"
+APP_VERSION = "2.6.8"
 WEB_DIR = os.path.join(APP_DIR, "web")
 
 app = FastAPI(title="智能锁视频监控中心", version=APP_VERSION, docs_url="/api/docs")
@@ -488,6 +488,8 @@ def ai_analyze(payload: dict = Body(default={})):
     aimap = aimod.video_ai_map()
     if payload.get("rels"):
         rels = list(payload["rels"])                      # 指定录像（可 redo）
+    elif payload.get("all"):
+        rels = [x["rel"] for x in media.list_saved()]     # 全量重析（含已分析）
     else:
         rels = [x["rel"] for x in media.list_saved()       # 全部分析未分析的
                 if x["rel"] not in aimap]
