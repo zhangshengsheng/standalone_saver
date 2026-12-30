@@ -176,13 +176,14 @@ def _probe_backend(bid, tid):
         try:
             eng = ove.get_engine(MODEL_DIR, MODELS["yunet"]["file"], MODELS["sface"]["file"])
         except Exception as e:
-            return False, 0, f"{type(e).__name__}: {str(e)[:220]}"
+            return False, 0, f"{type(e).__name__}: {str(e)[:600]}"
         ms = round((time.perf_counter() - t0) * 1000, 1)
         info = getattr(eng, "probe_info", {})
         global _OV_INFO
         _OV_INFO = dict(info)
         res.check("ai", "openvino-crosscheck", "ok",
-                  f"GPU/CPU 交叉校验通过：YuNet 最大差 {info.get('yunet_gpu_cpu_max_diff', '—')}，"
+                  f"GPU/CPU 交叉校验通过（编译配置：{info.get('compile_config', '默认')}）："
+                  f"YuNet 最大差 {info.get('yunet_gpu_cpu_max_diff', '—')}，"
                   f"SFace 余弦 {info.get('sface_cosine', '—')}")
         return True, ms, ""
     cv2 = _cv2()

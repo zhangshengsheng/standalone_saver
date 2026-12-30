@@ -39,6 +39,41 @@ class OvError(RuntimeError):
     pass
 
 
+def _compile_configs():
+    """Gen11（Jasper Lake）等老架构上，默认 fp16 编译可能触发
+    [GPU] ProgramBuilder build failed（IGC 老编译器对部分 fp16 kernel /
+    Winograd 卷积不支持）。逐个尝试编译配置，成功的会被记住。"""
+    cfgs = [("默认编译", None)]
+    try:
+        from openvino.properties import hint
+        from openvino import Type
+        # FP32 推理精度：避免老 IGC 编译 fp16 kernel 失败（Gen11 常见）
+        cfgs.append(("FP32 精度", {hint.inference_precision: Type.f32}))
+    except Exception:
+        pass
+    cfgs.append(("禁用 Winograd 卷积", {"GPU_DISABLE_WINOGRAD_CONVOLUTION": "YES"}))
+    return cfgs
+
+
+def _compile_pair(core, yunet_src, sface_src, device):
+    """按候选配置依次编译两个模型，返回 (yunet, sface, 配置名, 尝试记录)。"""
+    tries = []
+    for name, cfg in _compile_configs():
+        try:
+            if cfg:
+                m1 = core.compile_model(yunet_src, device, cfg)
+                m2 = core.compile_model(sface_src, device, cfg)
+            else:
+                m1 = core.compile_model(yunet_src, device)
+                m2 = core.compile_model(sface_src, device)
+            tries.append(f"{name}: 成功")
+            return m1, m2, name, tries
+        except Exception as e:
+            tries.append(f"{name}: {type(e).__name__}: {str(e)[:260]}")
+    raise OvError("GPU 编译全部失败（" + device + "）；尝试记录："
+                  + " || ".join(tries))
+
+
 def ov_installed():
     """openvino 包是否可用（不触发 GPU 初始化）。"""
     try:
@@ -85,8 +120,8 @@ class OvEngine:
         self.sface_src.reshape({self.sface_src.inputs[0].any_name:
                                 [1, 3, _FEAT_SIZE, _FEAT_SIZE]})
         t0 = time.perf_counter()
-        self.yunet_gpu = core.compile_model(self.yunet_src, device)
-        self.sface_gpu = core.compile_model(self.sface_src, device)
+        self.yunet_gpu, self.sface_gpu, self.compile_config, self.compile_tries = \
+            _compile_pair(core, self.yunet_src, self.sface_src, device)
         self.compile_ms = round((time.perf_counter() - t0) * 1000, 1)
         # CPU 插件编译仅用于交叉校验（惰性）
         self._cpu_pair = None
@@ -304,6 +339,8 @@ def get_engine(model_dir, yunet_file, sface_file, refresh=False):
         ok, info, reasons = eng.probe()
         if not ok:
             raise OvError("；".join(reasons) or "OpenVINO GPU 探测失败")
+        info["compile_config"] = getattr(eng, "compile_config", "")
+        info["compile_tries"] = getattr(eng, "compile_tries", [])
         eng.probe_info = info
         _engine = eng
         return _engine
