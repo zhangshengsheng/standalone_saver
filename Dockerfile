@@ -58,9 +58,10 @@ RUN if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
             /tmp/intel-neo/intel-igc-opencl_1.0.17537.24_amd64.deb \
             /tmp/intel-neo/intel-opencl-icd-legacy1_24.35.30872.36_amd64.deb \
         && rm -rf /var/lib/apt/lists/* /tmp/intel-neo \
-        && test -f /usr/lib/x86_64-linux-gnu/libigdrcl_legacy1.so \
-        && test -f /usr/lib/x86_64-linux-gnu/libigdgmm.so.12 \
-        && echo "NEO legacy1 ICD:" && cat /etc/OpenCL/vendors/*.icd; \
+        && test -f /usr/lib/x86_64-linux-gnu/intel-opencl/libigdrcl_legacy1.so \
+        && test -f /etc/OpenCL/vendors/intel_legacy1.icd \
+        && dpkg -s libigdgmm12 >/dev/null \
+        && echo "NEO legacy1 ICD -> $(cat /etc/OpenCL/vendors/intel_legacy1.icd)"; \
     else rm -rf /tmp/intel-neo; fi
 
 # GPU 诊断脚本：容器内执行 /opt/gpu/check-gpu.sh 输出完整链路状态
