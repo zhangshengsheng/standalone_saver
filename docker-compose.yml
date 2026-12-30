@@ -80,12 +80,14 @@ services:
         max-file: "3"
 
     # 资源限制（按 NAS 性能自行调整；不需要可整段删除）
-    # N5015 等 4 核低功耗 CPU 可把 cpus 调为 "4.0"，并在设置中限制转码/AI 各 2 线程避免互抢
+    # 注意：memory 不能低于 3G —— OpenVINO GPU 运行时编译（IGC 编译 cldnn
+    # 内核 + 模型）内存峰值超过 1G，限制过小会静默编译失败（日志为空的
+    # ProgramBuilder build failed）。N5015 等 4 核 CPU 建议 cpus "4.0"。
     deploy:
       resources:
         limits:
-          cpus: "2.0"
-          memory: 1024M
+          cpus: "4.0"
+          memory: 3072M
         reservations:
           memory: 128M
 
