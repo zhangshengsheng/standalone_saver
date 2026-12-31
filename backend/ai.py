@@ -326,6 +326,7 @@ def sync_workers():
 
 
 def ai_engine_status():
+    _heal_orphan_queued()
     b = _active_backend()
     return {"backend": b["label"], "device": b["device"], "mode": b["mode"],
             "fallback": b["fallback"], "workers": b["workers"],
@@ -342,6 +343,41 @@ def human_log(msg):
     try:
         from . import media
         media.notify("info", "AI 识别", msg)
+    except Exception:
+        pass
+
+
+_HEAL_LAST = 0.0
+
+
+def _heal_orphan_queued():
+    """自愈：video_ai 表遗留 QUEUED 记录但进度队列全空（多为重启丢失内存队列）
+    时，把它们重新入队，避免 AI 页永远显示「排队中」而任务页/队列里没有。"""
+    global _HEAL_LAST
+    now = time.time()
+    if now - _HEAL_LAST < 15:
+        return
+    _HEAL_LAST = now
+    try:
+        s = prog.snapshot("ai")["ai"]["counts"]
+        if s["running"] or s["queued"]:
+            return  # 队列正常工作，无需自愈
+        conn = db()
+        rels = [r["rel"] for r in conn.execute(
+            "SELECT rel FROM video_ai WHERE category='QUEUED'").fetchall()]
+        conn.close()
+        if not rels:
+            return
+        for rel in rels:
+            enqueue(rel)
+        print(f"[ai] 自愈：检测到 {len(rels)} 条遗留排队任务（队列已丢失），已重新入队",
+              flush=True)
+        try:
+            from . import media as _media
+            _media.notify("warning", "AI 识别",
+                          f"检测到 {len(rels)} 条遗留排队任务（重启后队列丢失），已自动恢复")
+        except Exception:
+            pass
     except Exception:
         pass
 
