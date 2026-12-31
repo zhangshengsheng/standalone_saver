@@ -1807,6 +1807,13 @@ const ProgressView = {
         load();
       } catch (e) { ElMessage.error(e.message); }
     }
+    async function retryFailed() {
+      try {
+        const r = await api('/api/ai/retry_failed', { method: 'POST', body: {} });
+        ElMessage.success(r.queued ? ('已重新排队 ' + r.queued + ' 个失败录像') : '没有失败的录像需要重试');
+        load();
+      } catch (e) { ElMessage.error(e.message); }
+    }
     function fmtDur(sec) {
       if (sec === undefined || sec === null) return '—';
       if (sec < 60) return sec + ' 秒';
@@ -1829,7 +1836,7 @@ const ProgressView = {
           info: d.engine && d.engine.ai, data: d.ai || {} },
       ];
     });
-    return { data, panels, loading, load, clearDone, control, fmtDur, fmtWait, pctOf,
+    return { data, panels, loading, load, clearDone, control, retryFailed, fmtDur, fmtWait, pctOf,
              statusColor, statusText };
   },
   template: `
@@ -1886,6 +1893,9 @@ const ProgressView = {
         <div style="flex:1;min-width:120px;background:rgba(255,154,171,.10);border-radius:10px;padding:10px 14px">
           <div style="color:var(--text-3);font-size:12px">失败</div>
           <div style="font-size:22px;font-weight:600;color:#ff9aab">{{ p.data.counts ? p.data.counts.failed : 0 }}</div>
+          <el-button v-if="p.key === 'ai' && p.data.counts && p.data.counts.failed"
+                     size="small" type="danger" text style="margin:-4px 0 0 -8px"
+                     @click="retryFailed" title="把所有分析失败的录像重新入队">重试全部失败</el-button>
         </div>
         <div style="flex:1;min-width:140px;background:rgba(139,152,173,.10);border-radius:10px;padding:10px 14px">
           <div style="color:var(--text-3);font-size:12px">预计剩余 / 平均耗时</div>

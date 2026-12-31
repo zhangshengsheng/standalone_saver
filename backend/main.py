@@ -500,6 +500,17 @@ def ai_analyze(payload: dict = Body(default={})):
     return {"ok": True, "queued": len(rels)}
 
 
+@app.post("/api/ai/retry_failed", dependencies=[Depends(authed)])
+def ai_retry_failed():
+    """把所有「分析失败」的录像一次性重新入队（跳过已在队列中的）。"""
+    aimap = aimod.video_ai_map()
+    rels = [rel for rel, a in aimap.items() if a and a.get("category") == "ERROR"]
+    for rel in rels:
+        aimod.enqueue(rel)
+    media.op_log("AI 重试失败", f"重新入队 {len(rels)} 个失败录像")
+    return {"ok": True, "queued": len(rels)}
+
+
 @app.get("/api/ai/persons", dependencies=[Depends(authed)])
 def ai_persons(status: str = ""):
     return {"items": aimod.persons_list(status or None)}
